@@ -1,5 +1,6 @@
 package com.github.mihomo.android.data
 
+import com.github.mihomo.android.core.parseIpv6LiteralBytes
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -11,6 +12,9 @@ object DnsRepository {
     private const val MAX_RECORDS = 500
     private const val MAX_DOMAIN_IP_ENTRIES = 2000
     private const val PUBLISH_INTERVAL_MS = 400L
+    internal const val EMPTY_ANSWER_LABEL = "NODATA"
+    private const val IPV6_FAKE_IP_BYTE0 = 0xFC
+    private const val IPV6_FAKE_IP_BYTE2_MASK = 0xC0
     private val nextId = AtomicLong(1)
     private val recordList = ArrayDeque<DnsRecord>(MAX_RECORDS)
 
@@ -41,7 +45,7 @@ object DnsRepository {
     // [DNS] dns.google --> [8.8.8.8 8.8.4.4] from 223.5.5.5
     // [DNS] cloudflare.com --> 104.16.132.229, 15ms
     private val arrowRegex = Regex(
-        """\[DNS]\s+(cache\s+hit\s+)?([^\s:]+)(?:\s+([A-Za-z0-9]+))?\s+-->\s+(\[[^]]+]|[0-9a-fA-F.:]+)(.*)$""",
+        """\[DNS]\s+(cache\s+hit\s+)?([^\s:]+)(?:\s+([A-Za-z0-9]+))?\s+-->\s+(\[[^]]*]|[0-9a-fA-F.:]+)(.*)$""",
         RegexOption.IGNORE_CASE
     )
     private val serverSuffixRegex = Regex("""from\s+([^\s,]+)""", RegexOption.IGNORE_CASE)
@@ -51,6 +55,31 @@ object DnsRepository {
         """\[DNS]\s+resolve\s+(\S+)\s+([A-Za-z0-9]+)\s+from\s+(\S+)""",
         RegexOption.IGNORE_CASE,
     )
+
+    /**
+     * Identifies Mihomo Fake-IP addresses for both IPv4 (`198.18.0.0/15`) and IPv6 (`fc00::/18`).
+     * Supports comma- or whitespace-separated multi-answer strings.
+     */
+    internal fun isFakeIpAddress(rawIp: String): Boolean {
+        if (rawIp.isBlank()) return false
+        return rawIp.split(',', ' ', '\t').any { token ->
+            val candidate = token.trim().trim('[', ']')
+            when {
+                candidate.isEmpty() -> false
+                candidate.startsWith("198.18.") || candidate.startsWith("198.19.") -> true
+                candidate.contains(':') -> isIpv6FakeIp(candidate)
+                else -> false
+            }
+        }
+    }
+
+    private fun isIpv6FakeIp(candidate: String): Boolean {
+        val bytes = parseIpv6LiteralBytes(candidate) ?: return false
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        return b0 == IPV6_FAKE_IP_BYTE0 && b1 == 0 && (b2 and IPV6_FAKE_IP_BYTE2_MASK) == 0
+    }
 
     @Synchronized
     fun addRecord(
@@ -63,7 +92,12 @@ object DnsRepository {
         isCacheHit: Boolean = false
     ) {
         val cleanDomain = domain.trim()
-        val cleanIp = ip.trim().trim('[', ']').split(whitespaceRegex).joinToString(", ")
+        val trimmedBracket = ip.trim()
+        val cleanIp = if (trimmedBracket == "[]") {
+            EMPTY_ANSWER_LABEL
+        } else {
+            trimmedBracket.trim('[', ']').split(whitespaceRegex).filter { it.isNotEmpty() }.joinToString(", ")
+        }
         if (cleanDomain.isBlank() || cleanIp.isBlank()) return
 
         val cleanServer = server?.trim()
@@ -71,11 +105,12 @@ object DnsRepository {
             ?.removePrefix("tcp://")
             ?.removeSuffix(":53")
 
-        val effectiveFakeIp = isFakeIp || cleanIp.startsWith("198.18.") || cleanIp.startsWith("198.19.")
+        val effectiveFakeIp = isFakeIp || isFakeIpAddress(cleanIp)
         val isResolving = cleanIp.equals("Resolving...", ignoreCase = true)
-        val resolvedType = resolveRecordType(type, isResolving, cleanIp)
+        val isEmptyAnswer = cleanIp == EMPTY_ANSWER_LABEL
+        val resolvedType = resolveRecordType(type, isResolving || isEmptyAnswer, cleanIp)
 
-        if (!isResolving) {
+        if (!isResolving && !isEmptyAnswer) {
             domainToIpMap[cleanDomain.lowercase(Locale.ROOT)] = cleanIp
         }
 

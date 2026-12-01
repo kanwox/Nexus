@@ -36,6 +36,7 @@ private const val TIME_CHECK_MASK = 0xFF
 private const val FALLBACK_GROUP_NAME = "节点选择"
 
 private val PROXIES_SECTION_KEYS = listOf("proxies", "Proxy", "Proxies", "proxy")
+private val PROXY_PROVIDERS_SECTION_KEYS = listOf("proxy-providers", "Proxy Providers")
 private val PROXY_GROUPS_SECTION_KEYS = listOf(
     "proxy-groups",
     "Proxy Group",
@@ -46,7 +47,8 @@ private val PROXY_GROUPS_SECTION_KEYS = listOf(
 )
 private val RULES_SECTION_KEYS = listOf("rules", "Rule", "Rules", "rule")
 private val GROUP_PROXIES_KEYS = listOf("proxies", "Proxies", "Proxy", "proxy")
-private val BUILTIN_TARGETS = setOf("DIRECT", "REJECT", "GLOBAL")
+private val BUILTIN_TARGETS = setOf("DIRECT", "REJECT", "REJECT-DROP", "GLOBAL")
+private const val MAX_PROVIDER_FILE_BYTES = 5L * 1024L * 1024L
 
 private class RegexTimeoutException(message: String) : RuntimeException(message)
 
@@ -97,10 +99,35 @@ private data class FallbackParserState(
     var currentGroupHidden: Boolean = false,
     var currentGroupFilter: String? = null,
     var currentGroupExcludeFilter: String? = null,
+    var currentGroupExcludeType: String? = null,
     var currentGroupIncludeAll: Boolean = false,
+    var currentGroupIncludeAllProviders: Boolean = false,
     var currentGroupProxies: MutableList<Proxy> = mutableListOf(),
     var rulesCount: Int = 0
 )
+
+private data class GroupFilterOptions(
+    val explicitProxies: List<String>,
+    val filterPattern: String?,
+    val excludePattern: String?,
+    val excludeTypePattern: String?,
+    val includeAllProxies: Boolean,
+    val includeAllProviders: Boolean,
+    val useProviders: List<String> = emptyList()
+)
+
+private data class ProviderCatalog(
+    val providerNames: Set<String> = emptySet(),
+    val providerProxies: Map<String, Map<String, String>> = emptyMap()
+) {
+    val allProviderNodeTypes: Map<String, String> by lazy {
+        val merged = LinkedHashMap<String, String>()
+        for (nodes in providerProxies.values) {
+            merged.putAll(nodes)
+        }
+        merged
+    }
+}
 
 object ProfileParser {
 
@@ -159,7 +186,8 @@ object ProfileParser {
         val savedHash = savedNodes.hashCode()
         val activeProfile = resolveActiveProfile(file, context)
         val resolvedScriptIds = resolveScriptIds(context, activeProfile)
-        val scriptKey = resolvedScriptIds.sorted().joinToString(",")
+        // Preserve exact script order in cache key: reordering scripts changes the output.
+        val scriptKey = resolvedScriptIds.joinToString(",")
         val prependRules = resolvePrependRules(activeProfile, overridePrependRules)
         val prependHash = prependRules.hashCode()
 
@@ -169,8 +197,9 @@ object ProfileParser {
         }
 
         val rawText = file.readText()
-        val (content, scriptRewriteFailed) = applyProfileScripts(context, rawText, resolvedScriptIds)
-        val parsed = parseYamlOrFallback(content, savedNodes, prependRules)
+        val profileName = activeProfile?.name ?: file.name
+        val (content, scriptRewriteFailed) = applyProfileScripts(context, rawText, resolvedScriptIds, profileName)
+        val parsed = parseYamlOrFallback(content, savedNodes, prependRules, context)
         if (!scriptRewriteFailed) {
             parsedCache[path] = CacheEntry(lm, len, savedHash, scriptKey, prependHash, parsed)
         }
@@ -256,7 +285,8 @@ object ProfileParser {
     private suspend fun applyProfileScripts(
         context: Context?,
         rawContent: String,
-        resolvedScriptIds: List<String>
+        resolvedScriptIds: List<String>,
+        profileName: String
     ): Pair<String, Boolean> {
         if (context == null || resolvedScriptIds.isEmpty()) {
             return rawContent to false
@@ -266,7 +296,8 @@ object ProfileParser {
                 context = context,
                 rawYaml = rawContent,
                 targetScriptIds = resolvedScriptIds,
-                logToRepo = false
+                logToRepo = false,
+                profileName = profileName
             )
             if (scriptResult.hasFailures) {
                 Log.w(
@@ -288,7 +319,8 @@ object ProfileParser {
 private fun parseYamlOrFallback(
     content: String,
     savedNodes: Map<String, String>,
-    prependRules: List<String>
+    prependRules: List<String>,
+    context: Context? = null
 ): ParsedProfile {
     return try {
         val yaml = YamlSupport.create()
@@ -296,7 +328,7 @@ private fun parseYamlOrFallback(
         if (data == null) {
             parseFallback(content, savedNodes, prependRules)
         } else {
-            buildParsedProfileFromMap(data, savedNodes, prependRules)
+            buildParsedProfileFromMap(data, savedNodes, prependRules, context)
         }
     } catch (ce: CancellationException) {
         throw ce
@@ -312,9 +344,11 @@ private fun parseYamlOrFallback(
 private fun buildParsedProfileFromMap(
     data: Map<*, *>,
     savedNodes: Map<String, String>,
-    prependRules: List<String>
+    prependRules: List<String>,
+    context: Context?
 ): ParsedProfile {
     val proxyMap = extractProxyMap(data)
+    val providers = extractProviderCatalog(data, context)
     val rawRules = data.getSection(RULES_SECTION_KEYS) as? List<*>
     val prependParsedRules = extractParsedRules(prependRules)
     val profileParsedRules = extractParsedRules(rawRules)
@@ -337,6 +371,7 @@ private fun buildParsedProfileFromMap(
                 addGroupFromMap(
                     item = item,
                     proxyMap = proxyMap,
+                    providers = providers,
                     rawGroupNames = rawGroupNames,
                     savedNodes = savedNodes,
                     groupNames = groupNames,
@@ -349,7 +384,7 @@ private fun buildParsedProfileFromMap(
 
     ensureDefaultFallbackGroup(groupNames, groupMap, proxyMap, savedNodes)
 
-    val totalNodes = proxyMap.size
+    val totalNodes = proxyMap.size + providers.allProviderNodeTypes.size
     val activeNode = groupMap.values.firstOrNull { !it.hidden }?.now
         ?: groupMap.values.firstOrNull()?.now
         ?: ""
@@ -366,9 +401,11 @@ private fun buildParsedProfileFromMap(
     )
 }
 
+@Suppress("LongParameterList")
 private fun addGroupFromMap(
     item: Map<*, *>,
     proxyMap: Map<String, String>,
+    providers: ProviderCatalog,
     rawGroupNames: Set<String>,
     savedNodes: Map<String, String>,
     groupNames: MutableList<String>,
@@ -384,24 +421,24 @@ private fun addGroupFromMap(
     }
     val explicitRaw = item.getSection(GROUP_PROXIES_KEYS) as? List<*>
     val explicitProxies = explicitRaw?.mapNotNull { it?.toString() } ?: emptyList()
-    val filterPattern = item.getField("filter")?.toString()?.trim()
-    val excludePattern = item.getField("exclude-filter")?.toString()?.trim()
-    val includeAll = isYamlTrue(item.getField("include-all")) ||
-        isYamlTrue(item.getField("include-all-proxies"))
-
-    val memberNames = resolveGroupMembers(
+    val includeAll = isYamlTrue(item.getField("include-all"))
+    val filterOptions = GroupFilterOptions(
         explicitProxies = explicitProxies,
-        proxyNames = proxyMap.keys,
-        filterPattern = filterPattern,
-        excludePattern = excludePattern,
-        includeAll = includeAll
+        filterPattern = item.getField("filter")?.toString()?.trim(),
+        excludePattern = item.getField("exclude-filter")?.toString()?.trim(),
+        excludeTypePattern = item.getField("exclude-type")?.toString()?.trim(),
+        includeAllProxies = includeAll || isYamlTrue(item.getField("include-all-proxies")),
+        includeAllProviders = includeAll || isYamlTrue(item.getField("include-all-providers")),
+        useProviders = extractStringList(item.getField("use"))
     )
+
+    val memberNames = resolveGroupMembers(proxyMap, providers, filterOptions)
     val proxies = memberNames.map { mName ->
-        val mType = proxyMap[mName] ?: if (mName in BUILTIN_TARGETS) mName else "Group"
+        val mType = resolveMemberType(mName, proxyMap, providers)
         Proxy(
             name = mName,
             title = mName,
-            subtitle = "",
+            subtitle = if (mType == "Provider") "Provider" else "",
             type = mType,
             delay = -1,
             isGroup = rawGroupNames.contains(mName)
@@ -418,6 +455,57 @@ private fun addGroupFromMap(
         groupNames.add(gName)
     }
     groupMap[gName] = ProxyGroup(type = gType, proxies = proxies, now = now, hidden = gHidden)
+}
+
+private fun resolveMemberType(
+    name: String,
+    proxyMap: Map<String, String>,
+    providers: ProviderCatalog
+): String = proxyMap[name]
+    ?: providers.allProviderNodeTypes[name]
+    ?: when {
+        name in BUILTIN_TARGETS -> name
+        name in providers.providerNames -> "Provider"
+        else -> "Group"
+    }
+
+private fun extractStringList(value: Any?): List<String> = when (value) {
+    is List<*> -> value.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+    is String -> value.trim().takeIf { it.isNotEmpty() }?.let { listOf(it) } ?: emptyList()
+    else -> emptyList()
+}
+
+private fun extractProviderCatalog(data: Map<*, *>, context: Context?): ProviderCatalog {
+    val rawProviders = data.getSection(PROXY_PROVIDERS_SECTION_KEYS) as? Map<*, *>
+        ?: return ProviderCatalog()
+    val providerNames = LinkedHashSet<String>()
+    val providerProxies = LinkedHashMap<String, Map<String, String>>()
+    val clashHome = context?.filesDir?.resolve("clash")
+    for ((rawName, rawCfg) in rawProviders) {
+        val provName = rawName?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+        providerNames += provName
+        if (clashHome != null && rawCfg is Map<*, *>) {
+            val relPath = rawCfg.getField("path")?.toString()?.trim()
+            if (!relPath.isNullOrEmpty() && ConfigValidation.isSafeProviderRelativePath(relPath)) {
+                val cachedNodes = loadCachedProviderProxies(clashHome, relPath)
+                if (cachedNodes.isNotEmpty()) {
+                    providerProxies[provName] = cachedNodes
+                }
+            }
+        }
+    }
+    return ProviderCatalog(providerNames = providerNames, providerProxies = providerProxies)
+}
+
+private fun loadCachedProviderProxies(clashHome: File, relPath: String): Map<String, String> {
+    return runCatching {
+        val canonicalHome = clashHome.canonicalFile
+        val target = File(canonicalHome, relPath).canonicalFile
+        if (!target.path.startsWith(canonicalHome.path + File.separator)) return emptyMap()
+        if (!target.isFile || target.length() <= 0L || target.length() > MAX_PROVIDER_FILE_BYTES) return emptyMap()
+        val parsed = YamlSupport.create().load<Any?>(target.readText()) as? Map<*, *> ?: return emptyMap()
+        extractProxyMap(parsed)
+    }.getOrDefault(emptyMap())
 }
 
 private fun isYamlTrue(value: Any?): Boolean =
@@ -533,33 +621,94 @@ private fun splitTopLevelRuleParts(ruleStr: String): List<String> {
     return parts
 }
 
-private fun resolveGroupMembers(
-    explicitProxies: List<String>,
-    proxyNames: Set<String>,
-    filterPattern: String?,
-    excludePattern: String?,
-    includeAll: Boolean
-): List<String> {
-    val memberSet = LinkedHashSet<String>(explicitProxies)
-    val filterRegex = ProfileParser.compileSafeRegex(filterPattern)
-    val excludeRegex = ProfileParser.compileSafeRegex(excludePattern)
+private fun compileBacktickRegexes(rawPattern: String?): List<Regex> {
+    if (rawPattern.isNullOrBlank()) return emptyList()
+    return rawPattern.split('`')
+        .mapNotNull { segment -> ProfileParser.compileSafeRegex(segment) }
+}
 
-    if (includeAll) {
-        for (pName in proxyNames) {
-            if (excludeRegex == null || !ProfileParser.safeRegexContains(excludeRegex, pName)) {
-                memberSet.add(pName)
+private fun parseExcludeTypes(rawExcludeType: String?): Set<String> {
+    if (rawExcludeType.isNullOrBlank()) return emptySet()
+    val result = HashSet<String>()
+    for (token in rawExcludeType.split('|', '`')) {
+        val norm = canonicalizeProxyType(token)
+        if (norm.isNotEmpty()) result += norm
+    }
+    return result
+}
+
+private fun canonicalizeProxyType(rawType: String): String =
+    when (val lower = rawType.trim().lowercase(Locale.ROOT)) {
+        "shadowsocks" -> "ss"
+        "shadowsocksr" -> "ssr"
+        "hy2" -> "hysteria2"
+        else -> lower
+    }
+
+private fun isNodeExcluded(
+    name: String,
+    type: String?,
+    excludeRegexes: List<Regex>,
+    excludeTypes: Set<String>
+): Boolean {
+    if (excludeRegexes.any { ProfileParser.safeRegexContains(it, name) }) return true
+    if (type != null && excludeTypes.isNotEmpty() && canonicalizeProxyType(type) in excludeTypes) return true
+    return false
+}
+
+private fun collectMatchingCandidates(
+    candidates: Map<String, String>,
+    filterRegexes: List<Regex>,
+    excludeRegexes: List<Regex>,
+    excludeTypes: Set<String>,
+    target: LinkedHashSet<String>
+) {
+    if (filterRegexes.isNotEmpty()) {
+        for (regex in filterRegexes) {
+            for ((pName, pType) in candidates) {
+                val matches = ProfileParser.safeRegexContains(regex, pName)
+                if (matches && !isNodeExcluded(pName, pType, excludeRegexes, excludeTypes)) {
+                    target.add(pName)
+                }
             }
         }
-    } else if (filterRegex != null) {
-        for (pName in proxyNames) {
-            val matchesFilter = ProfileParser.safeRegexContains(filterRegex, pName)
-            val excluded = excludeRegex != null && ProfileParser.safeRegexContains(excludeRegex, pName)
-            if (matchesFilter && !excluded) {
-                memberSet.add(pName)
+    } else {
+        for ((pName, pType) in candidates) {
+            if (!isNodeExcluded(pName, pType, excludeRegexes, excludeTypes)) {
+                target.add(pName)
             }
         }
-    } else if (excludeRegex != null) {
-        memberSet.removeAll { ProfileParser.safeRegexContains(excludeRegex, it) }
+    }
+}
+
+private fun resolveGroupMembers(
+    proxyMap: Map<String, String>,
+    providers: ProviderCatalog,
+    options: GroupFilterOptions
+): List<String> {
+    val memberSet = LinkedHashSet<String>(options.explicitProxies)
+    val filterRegexes = compileBacktickRegexes(options.filterPattern)
+    val excludeRegexes = compileBacktickRegexes(options.excludePattern)
+    val excludeTypes = parseExcludeTypes(options.excludeTypePattern)
+
+    val pullInline = options.includeAllProxies || filterRegexes.isNotEmpty()
+    if (pullInline) {
+        collectMatchingCandidates(proxyMap, filterRegexes, excludeRegexes, excludeTypes, memberSet)
+    } else if (excludeRegexes.isNotEmpty() || excludeTypes.isNotEmpty()) {
+        memberSet.removeAll { name -> isNodeExcluded(name, proxyMap[name], excludeRegexes, excludeTypes) }
+    }
+
+    val selectedProviders = LinkedHashSet<String>(options.useProviders)
+    if (options.includeAllProviders) {
+        selectedProviders.addAll(providers.providerNames)
+    }
+    for (provName in selectedProviders) {
+        val loadedNodes = providers.providerProxies[provName]
+        if (!loadedNodes.isNullOrEmpty()) {
+            collectMatchingCandidates(loadedNodes, filterRegexes, excludeRegexes, excludeTypes, memberSet)
+        } else {
+            memberSet.add(provName)
+        }
     }
     return memberSet.toList()
 }
@@ -680,7 +829,9 @@ private fun parseFallbackGroupLine(
             state.currentGroupHidden = false
             state.currentGroupFilter = null
             state.currentGroupExcludeFilter = null
+            state.currentGroupExcludeType = null
             state.currentGroupIncludeAll = false
+            state.currentGroupIncludeAllProviders = false
             state.currentGroupProxies = mutableListOf()
         }
         lower.startsWith("type:") ->
@@ -691,8 +842,17 @@ private fun parseFallbackGroupLine(
             state.currentGroupFilter = trimmed.substringAfter(":").trim().trim('"', '\'')
         lower.startsWith("exclude-filter:") ->
             state.currentGroupExcludeFilter = trimmed.substringAfter(":").trim().trim('"', '\'')
-        lower.startsWith("include-all:") || lower.startsWith("include-all-proxies:") ->
+        lower.startsWith("exclude-type:") ->
+            state.currentGroupExcludeType = trimmed.substringAfter(":").trim().trim('"', '\'')
+        lower.startsWith("include-all:") -> {
+            val enabled = trimmed.substringAfter(":").trim().trim('"', '\'').toBoolean()
+            state.currentGroupIncludeAll = enabled
+            state.currentGroupIncludeAllProviders = enabled
+        }
+        lower.startsWith("include-all-proxies:") ->
             state.currentGroupIncludeAll = trimmed.substringAfter(":").trim().trim('"', '\'').toBoolean()
+        lower.startsWith("include-all-providers:") ->
+            state.currentGroupIncludeAllProviders = trimmed.substringAfter(":").trim().trim('"', '\'').toBoolean()
         lower.startsWith("icon:") || lower.startsWith("img-url:") -> {
             val gName = state.currentGroupName
             if (gName != null) {
@@ -736,11 +896,16 @@ private fun finalizeFallbackGroup(state: FallbackParserState, savedNodes: Map<St
         state.groupNames.add(gName)
     }
     val resolvedMembers = resolveGroupMembers(
-        explicitProxies = state.currentGroupProxies.map { it.name },
-        proxyNames = state.proxyMap.keys,
-        filterPattern = state.currentGroupFilter,
-        excludePattern = state.currentGroupExcludeFilter,
-        includeAll = state.currentGroupIncludeAll
+        proxyMap = state.proxyMap,
+        providers = ProviderCatalog(),
+        options = GroupFilterOptions(
+            explicitProxies = state.currentGroupProxies.map { it.name },
+            filterPattern = state.currentGroupFilter,
+            excludePattern = state.currentGroupExcludeFilter,
+            excludeTypePattern = state.currentGroupExcludeType,
+            includeAllProxies = state.currentGroupIncludeAll,
+            includeAllProviders = state.currentGroupIncludeAllProviders
+        )
     )
     val explicitByName = state.currentGroupProxies.associateBy { it.name }
     val finalProxies = resolvedMembers.map { name ->

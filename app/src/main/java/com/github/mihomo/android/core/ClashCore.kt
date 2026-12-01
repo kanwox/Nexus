@@ -20,12 +20,17 @@ import com.github.kr328.clash.core.model.ProxySort
 import com.github.kr328.clash.core.model.Traffic
 import com.github.kr328.clash.core.model.TunnelState
 import com.github.mihomo.android.MihomoApplication
+import com.github.mihomo.android.data.ApiController
 import com.github.mihomo.android.data.ConfigManager
 import com.github.mihomo.android.data.LogRepository
+import com.github.mihomo.android.data.MihomoApi
 import com.github.mihomo.android.data.SettingsManager
 import java.io.File
+import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -34,6 +39,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -53,6 +61,14 @@ private const val PROXY_DELAY_POLL_INTERVAL_MS = 150L
 private const val LOAD_TIMEOUT_MS = 20_000L
 private const val ASSETS_READY_TIMEOUT_MS = 120_000L
 private const val MAX_VALID_DELAY_MS = 65534
+private const val PROTECT_WARN_THROTTLE_MS = 10_000L
+
+private val BIND_FAILURE_TOKENS = listOf(
+    "address already in use",
+    "eaddrinuse",
+    "bind:",
+    "external-controller"
+)
 
 private val TUN_IPV6_ADDRESS_BYTES = parseIpv6LiteralBytes(TunConfig.IPV6_ADDRESS)
 private val TUN_IPV6_PORTAL_BYTES = parseIpv6LiteralBytes(TunConfig.IPV6_PORTAL)
@@ -107,10 +123,38 @@ internal fun isHealthCheckReusable(
     staleThresholdMs: Long = HEALTH_CHECK_STALE_MS,
 ): Boolean = !isCompleted && (nowMs - startedAtMs) in 0 until staleThresholdMs
 
+internal fun isControllerPortBindFailure(error: Throwable?): Boolean {
+    var current = error
+    var depth = 0
+    while (current != null && depth < 8) {
+        val msg = current.message?.lowercase(Locale.ROOT)
+        if (msg != null && BIND_FAILURE_TOKENS.any { msg.contains(it) }) {
+            return true
+        }
+        current = current.cause
+        depth++
+    }
+    return false
+}
+
 private fun createTunCallback(vpnService: VpnService, cm: ConnectivityManager?): TunInterface =
     object : TunInterface {
+        private val lastProtectWarnAtMs = AtomicLong(0L)
+        private val suppressedProtectFailures = AtomicInteger(0)
+
         override fun markSocket(fd: Int) {
-            vpnService.protect(fd)
+            if (!vpnService.protect(fd)) {
+                val now = System.currentTimeMillis()
+                val prev = lastProtectWarnAtMs.get()
+                if (now - prev >= PROTECT_WARN_THROTTLE_MS && lastProtectWarnAtMs.compareAndSet(prev, now)) {
+                    val suppressed = suppressedProtectFailures.getAndSet(0)
+                    val suffix = if (suppressed > 0) " (suppressed $suppressed earlier)" else ""
+                    Log.w(CORE_TAG, "VpnService.protect($fd) returned false$suffix")
+                    LogRepository.addLog("warning", "VPN 套接字保护失败 (fd=$fd)$suffix，可能存在路由环路或权限异常")
+                } else {
+                    suppressedProtectFailures.incrementAndGet()
+                }
+            }
         }
 
         override fun querySocketUid(protocol: Int, source: String, target: String): Int =
@@ -279,9 +323,11 @@ object ClashCore {
     @Volatile
     private var initialized = false
 
-    @Volatile
-    var isCoreLoaded = false
-        private set
+    private val _isCoreLoadedFlow = MutableStateFlow(false)
+    val isCoreLoadedFlow: StateFlow<Boolean> = _isCoreLoadedFlow.asStateFlow()
+
+    val isCoreLoaded: Boolean
+        get() = _isCoreLoadedFlow.value
 
     fun updateTrackedPhysicalNetwork(network: Network?) {
         trackedPhysicalNetwork = network
@@ -363,11 +409,6 @@ object ClashCore {
         }.getOrDefault(false)
     }
 
-    @Suppress("unused")
-    suspend fun ensureInitialized(context: Context) = withContext(Dispatchers.IO) {
-        init(context)
-    }
-
     private fun restoreSavedSelectors(context: Context, profileId: String?) {
         runCatching {
             val settings = SettingsManager(context)
@@ -389,7 +430,18 @@ object ClashCore {
             try {
                 init(context)
                 val configFile = ConfigManager.prepareConfig(context, profileFile)
-                val res = load(configFile, profileId)
+                val firstResult = load(configFile, profileId)
+                val res = if (firstResult.isFailure && isControllerPortBindFailure(firstResult.exceptionOrNull())) {
+                    Log.w(CORE_TAG, "Controller port bind failed during nativeLoad; reacquiring port and retrying once")
+                    if (ApiController.reacquire()) {
+                        val retryFile = ConfigManager.prepareConfig(context, profileFile)
+                        load(retryFile, profileId)
+                    } else {
+                        firstResult
+                    }
+                } else {
+                    firstResult
+                }
                 if (res.isSuccess) {
                     restoreSavedSelectors(context, profileId)
                     notifyNetworkChanged(context, force = true)
@@ -495,7 +547,7 @@ object ClashCore {
                 val deferred = startNativeLoad(configDir)
                 awaitNativeLoadCompletion(configDir, deferred)
                 activeGroupChecks.clear()
-                isCoreLoaded = true
+                _isCoreLoadedFlow.value = true
                 loadedProfileId = profileId
                 Result.success(Unit)
             } catch (e: CancellationException) {
@@ -512,6 +564,12 @@ object ClashCore {
         runCatching { Bridge.nativeSuspend(suspended) }
     }
 
+    fun forceGcSafely() {
+        if (!initialized) return
+        runCatching { Bridge.nativeForceGc() }
+            .onFailure { Log.w(CORE_TAG, "nativeForceGc failed", it) }
+    }
+
     fun startTun(
         fd: Int,
         stack: String = "mips",
@@ -520,7 +578,9 @@ object ClashCore {
         dns: String = TunConfig.DNS,
         vpnService: VpnService,
     ) {
-        ensureInitializedIfPossible(vpnService)
+        if (!ensureInitializedIfPossible(vpnService)) {
+            throw ClashException("Native core is not initialized; cannot start TUN")
+        }
         val effectiveStack = if (stack.equals("gvisor", ignoreCase = true)) "gvisor" else "mips"
         Log.i(CORE_TAG, "Starting TUN with fd=$fd, stack=$effectiveStack (configured=$stack)")
         val cm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -675,16 +735,35 @@ object ClashCore {
     suspend fun healthCheck(name: String, onProgress: ((String, Int) -> Unit)? = null): Map<String, Int> =
         healthCheckGroupNative(name, onProgress)
 
+    private fun isRejectedBuiltinProxy(proxyName: String): Boolean =
+        proxyName.equals("REJECT", ignoreCase = true) ||
+            proxyName.equals("REJECT-DROP", ignoreCase = true) ||
+            proxyName.equals("COMPATIBLE", ignoreCase = true)
+
+    private fun probeSingleProxyDelayViaApi(proxyName: String): Int? {
+        if (!ApiController.isReady) return null
+        return when (
+            val probe = MihomoApi.probeProxyDelay(
+                proxyName = proxyName,
+                url = MihomoApi.DEFAULT_DELAY_TEST_URL,
+                timeoutMs = HEALTH_CHECK_TIMEOUT_MS.toInt()
+            )
+        ) {
+            is MihomoApi.ProxyDelayProbeResult.Success -> probe.delayMs
+            MihomoApi.ProxyDelayProbeResult.Timeout -> -2
+            MihomoApi.ProxyDelayProbeResult.Unavailable -> null
+        }
+    }
+
     suspend fun testProxyDelayNative(proxyName: String, groupName: String? = null): Int = withContext(Dispatchers.IO) {
         if (proxyName.equals("DIRECT", ignoreCase = true)) return@withContext 0
-        if (proxyName.equals("REJECT", ignoreCase = true) || proxyName.equals("COMPATIBLE", ignoreCase = true)) {
-            return@withContext -2
-        }
+        if (isRejectedBuiltinProxy(proxyName)) return@withContext -2
 
         val allGroups = queryGroupNames()
         if (allGroups.contains(proxyName)) {
             return@withContext testGroupDelayInternal(proxyName)
         }
+        probeSingleProxyDelayViaApi(proxyName)?.let { return@withContext it }
 
         val groupCache = HashMap<String, ProxyGroup?>()
         fun cachedGroup(g: String): ProxyGroup? = groupCache.getOrPut(g) { queryGroup(g) }
@@ -765,15 +844,9 @@ object ClashCore {
         return result
     }
 
-    @Suppress("unused")
-    fun healthCheckAll() {
-        if (!initialized) return
-        runCatching { Bridge.nativeHealthCheckAll() }
-    }
-
     fun reset() {
         synchronized(resetLock) {
-            isCoreLoaded = false
+            _isCoreLoadedFlow.value = false
             loadedProfileId = null
             lastNotifiedDns = null
             lastNotifiedTzId = null

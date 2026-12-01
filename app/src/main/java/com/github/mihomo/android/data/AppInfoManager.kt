@@ -27,7 +27,7 @@ object AppInfoManager {
 
     suspend fun getInstalledApps(context: Context): List<InstalledApp> = withContext(Dispatchers.IO) {
         val pm = context.packageManager
-        val apps = pm.getInstalledApplications(PackageManager.GET_META_DATA)
+        val apps = pm.getInstalledApplications(0)
 
         apps.mapNotNull { appInfo ->
             if (appInfo.packageName == context.packageName) return@mapNotNull null

@@ -1,5 +1,6 @@
 package com.github.mihomo.android.data
 
+import org.junit.After
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -15,10 +16,18 @@ import org.junit.Test
  */
 class RequestRepositoryIsActiveTest {
 
+    private var previousThrottling: Boolean = true
+
     @Before
     fun setUp() {
+        previousThrottling = ThrottledPublisher.isThrottlingEnabled
         ThrottledPublisher.isThrottlingEnabled = false
         RequestRepository.clearAll()
+    }
+
+    @After
+    fun tearDown() {
+        ThrottledPublisher.isThrottlingEnabled = previousThrottling
     }
 
     private fun conn(
@@ -145,12 +154,14 @@ class RequestRepositoryIsActiveTest {
                 connections = listOf(
                     conn("c1", rule = "DomainSuffix"),
                     conn("c2", rule = "Reject"),
-                    conn("c3", chains = listOf("REJECT"))
+                    conn("c3", chains = listOf("REJECT")),
+                    conn("c4", chains = listOf("REJECT-DROP"))
                 ),
                 uploadTotal = 0L,
                 downloadTotal = 0L
             )
         )
         org.junit.Assert.assertEquals(1, RequestRepository.activeCountFlow.value)
+        assertFalse(RequestRepository.recordsFlow.value.first { it.connectionId == "c4" }.isActive)
     }
 }

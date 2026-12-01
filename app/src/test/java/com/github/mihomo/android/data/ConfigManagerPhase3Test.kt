@@ -125,31 +125,69 @@ class ConfigManagerPhase3Test {
     }
 
     @Test
-    fun `sanitizeUserConfigByText handles uniform indent, preserves node port, truncates docs, and strips flow keys`() {
-        val indentedBroken = """
-              mode: global
-              external-controller: 0.0.0.0:9090
-              proxies:
-                - name: n1
-                  type: ss
-                  port: 443
-              broken: [
-            ---
-            secret: leaked
+    fun `provider validation preserves valid providers and blocks SSRF urls and escaping file paths`() {
+        val mixedProviders = """
+            proxy-providers:
+              good-sub:
+                type: http
+                url: https://example.com/sub.yaml
+                path: ./providers/sub.yaml
+              ssrf-sub:
+                type: http
+                url: http://169.254.169.254/latest/meta-data
+                path: ./providers/meta.yaml
+              escape-file:
+                type: file
+                path: ../../shared_prefs/mihomo_settings.xml
+            rule-providers:
+              good-rules:
+                type: file
+                path: ruleset/cn.yaml
+              abs-rules:
+                type: file
+                path: /etc/passwd
+            proxies: []
         """.trimIndent()
-        val cleaned = ConfigValidation.sanitizeUserConfigByText(indentedBroken)
-        assertFalse(cleaned.contains("mode: global"))
-        assertFalse(cleaned.contains("external-controller"))
-        assertFalse(cleaned.contains("secret: leaked"))
-        assertTrue(cleaned.contains("port: 443"))
+        assertNotNull(ConfigManager.validateConfigStructure(mixedProviders))
 
-        val flowBroken = """
-            {"external-controller": "0.0.0.0:9090", "proxies": []
-            broken: [
-        """.trimIndent()
-        val cleanedFlow = ConfigValidation.sanitizeUserConfigByText(flowBroken)
-        assertFalse(cleanedFlow.contains("external-controller"))
-        assertTrue(cleanedFlow.contains("proxies"))
+        val sanitized = ConfigManager.sanitizeUserConfig(mixedProviders)
+        val parsed = YamlSupport.create().load<Map<String, Any?>>(sanitized)
+        val proxyProviders = parsed["proxy-providers"] as Map<*, *>
+        assertTrue(proxyProviders.containsKey("good-sub"))
+        assertFalse(proxyProviders.containsKey("ssrf-sub"))
+        assertFalse(proxyProviders.containsKey("escape-file"))
+
+        val ruleProviders = parsed["rule-providers"] as Map<*, *>
+        assertTrue(ruleProviders.containsKey("good-rules"))
+        assertFalse(ruleProviders.containsKey("abs-rules"))
+    }
+
+    @Test
+    fun `commitSubscriptionUpdate aborts safely when atomic backup cannot be written`() {
+        val ctx = TestProfileContext(tempDir)
+        val item = ConfigManager.saveLocalProfile(ctx, "Safe", "proxies:\n  - name: old\n    type: ss\n")
+        val staged = ProfileStore.profileStagedFile(ctx, item.id)!!
+        staged.writeText("proxies:\n  - name: new\n    type: ss\n")
+        // Make backup path a non-empty directory so atomic replace fails
+        val unwritableBackupDir = File(tempDir, "blocked_bak_dir").apply {
+            mkdirs()
+            resolve("sentinel").writeText("busy")
+        }
+        val result = runCatching {
+            ProfileStore.commitSubscriptionUpdate(
+                context = ctx,
+                id = item.id,
+                fallbackName = "Safe",
+                url = "https://sub.example.com/sub",
+                file = item.file,
+                stagedFile = staged,
+                backupFile = unwritableBackupDir,
+                userInfo = null
+            )
+        }
+        assertTrue(result.isFailure)
+        assertTrue(item.file.readText().contains("name: old"))
+        assertFalse(staged.exists())
     }
 
     @Test
@@ -259,6 +297,39 @@ class ConfigManagerPhase3Test {
         ConfigManager.migrateLegacyScriptScopes(ctx)
         val afterSecondCall = ConfigManager.getProfiles(ctx, forceReload = true).single()
         assertTrue(afterSecondCall.scriptIds.isEmpty())
+    }
+
+    @Test
+    fun `executeScripts and ProfileParser strictly respect activeProfile scriptIds order`() = kotlinx.coroutines.runBlocking {
+        val ctx = TestProfileContext(tempDir)
+        val scriptA = ScriptManager.saveScript(
+            context = ctx,
+            name = "SetOrderA",
+            code = "function main(c) { c.rules = ['DOMAIN,a.example,DIRECT', 'MATCH,DIRECT']; return c; }",
+            enabled = true
+        )
+        val scriptB = ScriptManager.saveScript(
+            context = ctx,
+            name = "SetOrderB",
+            code = "function main(c) { c.rules = ['DOMAIN,b.example,DIRECT', 'MATCH,DIRECT']; return c; }",
+            enabled = true
+        )
+        val profile = ConfigManager.saveLocalProfile(
+            ctx,
+            "OrderedProfile",
+            "proxies:\n  - { name: N1, type: ss }\nrules:\n  - MATCH,DIRECT\n"
+        ).copy(scriptEnabled = true, scriptIds = listOf(scriptA.id, scriptB.id))
+        ConfigManager.updateProfile(ctx, profile)
+
+        // scriptA runs first, then scriptB overwrites rules -> b.example wins.
+        val parsedAB = ProfileParser.parse(profile.file, context = ctx)
+        assertEquals("b.example", parsedAB.rules.first().payload)
+
+        // Reverse order in scriptIds -> scriptB runs first, then scriptA overwrites rules -> a.example wins!
+        // Cache key MUST NOT sort scriptIds, otherwise stale parsedAB would be returned.
+        ConfigManager.updateProfile(ctx, profile.copy(scriptIds = listOf(scriptB.id, scriptA.id)))
+        val parsedBA = ProfileParser.parse(profile.file, context = ctx)
+        assertEquals("a.example", parsedBA.rules.first().payload)
     }
 
     private fun mockResponse(url: String, contentDisposition: String): Response =

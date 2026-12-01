@@ -12,8 +12,11 @@ import java.util.concurrent.TimeUnit
 
 class LogRepositoryTest {
 
+    private var previousThrottling: Boolean = true
+
     @Before
     fun setUp() {
+        previousThrottling = ThrottledPublisher.isThrottlingEnabled
         ThrottledPublisher.isThrottlingEnabled = false
         LogRepository.setDiagnosticFileForTest(null)
         LogRepository.clear()
@@ -23,6 +26,7 @@ class LogRepositoryTest {
     fun tearDown() {
         LogRepository.setDiagnosticFileForTest(null)
         LogRepository.clear()
+        ThrottledPublisher.isThrottlingEnabled = previousThrottling
     }
 
     @Test

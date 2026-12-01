@@ -2,6 +2,7 @@
 
 package com.github.mihomo.android.data
 
+import androidx.annotation.VisibleForTesting
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -106,19 +107,9 @@ internal class ThrottledPublisher(
     }
 
     companion object {
-        private val isRunningTests: Boolean by lazy {
-            try {
-                (System.getProperty("java.class.path") ?: "").contains("junit") ||
-                    Thread.currentThread().stackTrace.any {
-                        it.className.startsWith("org.junit.") || it.className.startsWith("org.testng.")
-                    }
-            } catch (_: Exception) {
-                false
-            }
-        }
-
         @Volatile
-        var isThrottlingEnabled: Boolean = !isRunningTests
+        @VisibleForTesting
+        var isThrottlingEnabled: Boolean = true
 
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     }

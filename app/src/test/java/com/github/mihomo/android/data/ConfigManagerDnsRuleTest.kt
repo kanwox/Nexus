@@ -93,33 +93,38 @@ class ConfigManagerDnsRuleTest {
     }
 
     @Test
-    fun `textual DNS helper still injects the reject rule at top`() {
-        val broken = "external-controller: x\n  : : :\nproxies: []\nrules:\n  - MATCH,DIRECT"
-        val filtered = ConfigValidation.sanitizeUserConfigByText(broken)
-        val out = ConfigValidation.injectDnsRejectRuleTextually(filtered)
-
-        assertTrue("the DNS reject rule was dropped by the text helper", out.contains("DST-PORT,53"))
-        assertTrue(out.contains("NETWORK,UDP"))
-        assertTrue(out.contains("NETWORK,TCP"))
-        val ruleIndex = out.indexOf("DST-PORT,53")
-        val matchIndex = out.indexOf("MATCH,DIRECT")
-        assertTrue("the reject rule must come first", ruleIndex in 0 until matchIndex)
-    }
-
-    @Test
-    fun `textual DNS helper creates a rules section when there is none`() {
-        val broken = "external-controller: x\n  : : :\nproxies: []"
-        val out = ConfigValidation.injectDnsRejectRuleTextually(ConfigValidation.sanitizeUserConfigByText(broken))
-
-        assertTrue(out.contains("rules:"))
-        assertTrue(out.contains("DST-PORT,53"))
-    }
-
-    @Test
     fun `broken yaml fails closed instead of silently falling back to regex`() {
         val broken = "external-controller: x\n  : : :\nproxies: []\nrules:\n  - MATCH,DIRECT"
         org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
             ConfigManager.sanitizeUserConfig(broken, blockThirdPartyDns = true)
         }
+    }
+
+    @Test
+    fun `empty sanitized map returns empty string instead of empty braces`() {
+        val onlyProtected = """
+            mode: global
+            allow-lan: true
+            geodata-loader: standard
+            external-controller: 0.0.0.0:9090
+        """.trimIndent()
+        assertEquals("", ConfigManager.sanitizeUserConfig(onlyProtected))
+    }
+
+    @Test
+    fun `sub-rules is preserved while geodata-loader is stripped`() {
+        val raw = """
+            geodata-loader: standard
+            sub-rules:
+              sub1:
+                - DOMAIN-SUFFIX,example.com,DIRECT
+            rules:
+              - SUB-RULE,(NETWORK,TCP),sub1
+              - MATCH,DIRECT
+        """.trimIndent()
+        val out = ConfigManager.sanitizeUserConfig(raw)
+        assertFalse(out.contains("geodata-loader"))
+        assertTrue(out.contains("sub-rules"))
+        assertTrue(out.contains("sub1"))
     }
 }

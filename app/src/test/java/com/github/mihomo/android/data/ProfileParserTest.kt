@@ -339,4 +339,58 @@ class ProfileParserTest {
         val safeRegex = requireNotNull(ProfileParser.compileSafeRegex("^HK"))
         assertTrue(ProfileParser.safeRegexContains(safeRegex, "HK" + "x".repeat(5000)))
     }
+
+    @Test
+    fun `include-all combines cumulatively with filter, exclude-filter, exclude-type, and backtick regexes`() =
+        runBlocking {
+            tempFile.writeText(
+                """
+                proxies:
+                  - { name: "HK-01", type: vless }
+                  - { name: "HK-SS-02", type: shadowsocks }
+                  - { name: "HK-Expire", type: vless }
+                  - { name: "TW-01", type: trojan }
+                  - { name: "US-01", type: vless }
+                proxy-groups:
+                  - name: "TW-THEN-HK"
+                    type: select
+                    include-all: true
+                    filter: "TW`HK"
+                    exclude-filter: "Expire"
+                    exclude-type: "ss|direct"
+                rules: []
+                """.trimIndent()
+            )
+            val parsed = ProfileParser.parse(tempFile)
+            val group = requireNotNull(parsed.groups["TW-THEN-HK"])
+            assertEquals(listOf("TW-01", "HK-01"), group.proxies.map { it.name })
+        }
+
+    @Test
+    fun `supports use and include-all-providers for proxy-providers`() = runBlocking {
+        tempFile.writeText(
+            """
+            proxy-providers:
+              airport-a:
+                type: http
+                url: https://example.com/a.yaml
+              airport-b:
+                type: http
+                url: https://example.com/b.yaml
+            proxy-groups:
+              - name: "SingleProvider"
+                type: select
+                use:
+                  - airport-a
+              - name: "AllProviders"
+                type: select
+                include-all-providers: true
+            rules: []
+            """.trimIndent()
+        )
+        val parsed = ProfileParser.parse(tempFile)
+        assertEquals(listOf("airport-a"), parsed.groups["SingleProvider"]?.proxies?.map { it.name })
+        assertEquals(listOf("airport-a", "airport-b"), parsed.groups["AllProviders"]?.proxies?.map { it.name })
+        assertEquals("Provider", parsed.groups["AllProviders"]?.proxies?.first()?.type)
+    }
 }

@@ -2,19 +2,28 @@ package com.github.mihomo.android.data
 
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 
 class DnsAndRequestRepositoryTest {
 
+    private var previousThrottling: Boolean = true
+
     @Before
     fun setUp() {
+        previousThrottling = ThrottledPublisher.isThrottlingEnabled
         ThrottledPublisher.isThrottlingEnabled = false
         DnsRepository.clear()
         RequestRepository.resetTransportForTest()
         RequestRepository.clearAll()
         LogRepository.clear()
+    }
+
+    @After
+    fun tearDown() {
+        ThrottledPublisher.isThrottlingEnabled = previousThrottling
     }
 
     private fun conn(
@@ -282,5 +291,74 @@ class DnsAndRequestRepositoryTest {
         val r2 = records.first { it.connectionId == "c-uid-2" }
         assertEquals("UID 10042", r1.sourceApp)
         assertEquals("UID 10042", r2.sourceApp)
+    }
+
+    @Test
+    fun `test DnsRepository recognizes IPv6 Fake-IP fc00_18 and empty bracket answers`() {
+        assertTrue(DnsRepository.isFakeIpAddress("198.18.0.2"))
+        assertTrue(DnsRepository.isFakeIpAddress("fc00::1"))
+        assertTrue(DnsRepository.isFakeIpAddress("fc00:3fff:0000::5"))
+        assertFalse(DnsRepository.isFakeIpAddress("fc00:4000::1"))
+        assertFalse(DnsRepository.isFakeIpAddress("fd00::1"))
+
+        DnsRepository.parseFromLog("[DNS] v6.example.com AAAA --> fc00::42")
+        val v6Record = DnsRepository.recordsFlow.value.first { it.domain == "v6.example.com" }
+        assertTrue(v6Record.isFakeIp)
+        assertEquals("AAAA", v6Record.type)
+
+        DnsRepository.parseFromLog("[DNS] resolve nodata.example.com AAAA from udp://223.5.5.5:53")
+        DnsRepository.parseFromLog("[DNS] nodata.example.com AAAA --> [] from udp://223.5.5.5:53")
+        val nodataRecord = DnsRepository.recordsFlow.value.first { it.domain == "nodata.example.com" }
+        assertEquals(DnsRepository.EMPTY_ANSWER_LABEL, nodataRecord.ip)
+        assertNull(DnsRepository.findIpForDomain("nodata.example.com"))
+    }
+
+    @Test
+    fun `test RequestRepository formats IPv6 endpoints with brackets and prefers kernel uid and process`() {
+        assertEquals("[fdfe:dcba:9876::1]:54321", formatHostPortForLookup("fdfe:dcba:9876::1", 54321))
+        assertEquals("[2606:4700::1111]:443", formatHostPortForLookup("[2606:4700::1111]", 443))
+        assertEquals("172.19.0.1:54321", formatHostPortForLookup("172.19.0.1", 54321))
+
+        val capturedEndpoints = mutableListOf<Pair<String, String>>()
+        RequestRepository.setUidResolverForTest { _, src, dst ->
+            capturedEndpoints += src to dst
+            10099
+        }
+        val ipv6FallbackConn = MihomoApi.ApiConnection(
+            id = "v6-fallback",
+            host = "ipv6.example.com",
+            destinationIp = "2606:4700:4700::1111",
+            destinationPort = 443,
+            network = "TCP",
+            sourceIp = "fdfe:dcba:9876::1",
+            sourcePort = 50001,
+            rule = "Match",
+            rulePayload = "",
+            chains = listOf("DIRECT"),
+            uploadBytes = 1L,
+            downloadBytes = 1L,
+            startMs = System.currentTimeMillis()
+        )
+        val kernelMetaConn = ipv6FallbackConn.copy(
+            id = "v6-kernel-meta",
+            uid = 10200,
+            process = "Firefox",
+            processPath = "org.mozilla.firefox"
+        )
+        RequestRepository.applySnapshot(
+            MihomoApi.ConnectionsSnapshot(
+                connections = listOf(ipv6FallbackConn, kernelMetaConn),
+                uploadTotal = 0L,
+                downloadTotal = 0L
+            )
+        )
+        assertEquals(1, capturedEndpoints.size)
+        assertEquals("[fdfe:dcba:9876::1]:50001" to "[2606:4700:4700::1111]:443", capturedEndpoints.single())
+
+        val records = RequestRepository.recordsFlow.value
+        assertEquals("UID 10099", records.first { it.connectionId == "v6-fallback" }.sourceApp)
+        val kernelRec = records.first { it.connectionId == "v6-kernel-meta" }
+        assertEquals("Firefox", kernelRec.sourceApp)
+        assertEquals("org.mozilla.firefox", kernelRec.packageName)
     }
 }
