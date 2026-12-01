@@ -139,7 +139,10 @@ class CoreLogicTest {
     fun `ClashCore uninitialized guards return safe defaults without loading native library`() {
         ClashCore.reset()
         ClashCore.setSuspended(false)
+        ClashCore.forceGcSafely()
         ClashCore.stopTun()
+        assertFalse(ClashCore.isCoreLoaded)
+        assertFalse(ClashCore.isCoreLoadedFlow.value)
         assertEquals(0L, ClashCore.queryTrafficNow())
         assertEquals(0L, ClashCore.queryTrafficTotal())
         assertEquals("Unknown (uninitialized)", ClashCore.getCoreVersion())
@@ -147,6 +150,17 @@ class CoreLogicTest {
         assertTrue(ClashCore.queryGroupNames().isEmpty())
         assertEquals(null, ClashCore.queryGroup("Proxy"))
         assertFalse(ClashCore.patchSelector("Proxy", "DIRECT"))
-        ClashCore.healthCheckAll()
+    }
+
+    @Test
+    fun `isControllerPortBindFailure detects port bind errors across cause chains`() {
+        val direct = IllegalStateException("listen tcp 127.0.0.1:9090: bind: address already in use")
+        assertTrue(isControllerPortBindFailure(direct))
+
+        val nested = RuntimeException("load failed", IllegalStateException("external-controller start failed"))
+        assertTrue(isControllerPortBindFailure(nested))
+
+        assertFalse(isControllerPortBindFailure(IllegalStateException("invalid yaml syntax")))
+        assertFalse(isControllerPortBindFailure(null))
     }
 }

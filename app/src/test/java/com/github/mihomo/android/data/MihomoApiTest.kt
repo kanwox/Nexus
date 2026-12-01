@@ -24,6 +24,7 @@ class MihomoApiTest {
     @Before
     fun setUp() {
         ApiController.configureForTest()
+        MihomoApi.resetMemoryCacheForTest()
     }
 
     @After
@@ -31,6 +32,7 @@ class MihomoApiTest {
         servers.forEach { runCatching { it.stop(0) } }
         servers.clear()
         ApiController.configureForTest()
+        MihomoApi.resetMemoryCacheForTest()
     }
 
     private data class CapturedRequest(
@@ -268,5 +270,132 @@ class MihomoApiTest {
 
         val noName = Json.parseToJsonElement("""{"type":"Selector"}""") as JsonObject
         assertNull(MihomoApi.parseProxy(noName))
+    }
+
+    @Test
+    fun `memoryInuse reads first NDJSON line from streaming endpoint without blocking and uses connections cache`() {
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+        server.createContext("/memory") { exchange ->
+            exchange.responseHeaders.add("Content-Type", "application/json")
+            exchange.sendResponseHeaders(200, 0)
+            val out = exchange.responseBody
+            out.write("{\"inuse\":42949672,\"oslimit\":0}\n".toByteArray(Charsets.UTF_8))
+            out.flush()
+            // Simulate an endless Mihomo /memory stream that stays open until the client closes it.
+            runCatching { Thread.sleep(10_000) }
+            runCatching { exchange.close() }
+        }
+        server.start()
+        servers.add(server)
+        ApiController.configureForTest(server.address.port, "secret-mem")
+
+        val startMs = System.currentTimeMillis()
+        val mem = MihomoApi.memoryInuse()
+        val elapsedMs = System.currentTimeMillis() - startMs
+        assertEquals(42_949_672L, mem)
+        assertTrue("memoryInuse must return immediately after first line (took ${elapsedMs}ms)", elapsedMs < 2_500L)
+
+        // Parsing a /connections snapshot with top-level memory refreshes the live cache.
+        val snapObj = Json.parseToJsonElement(
+            """{"uploadTotal":0,"downloadTotal":0,"memory":55112233,"connections":[]}"""
+        ) as JsonObject
+        val snap = requireNotNull(MihomoApi.parseConnections(snapObj))
+        assertEquals(55_112_233L, snap.memory)
+        assertEquals(55_112_233L, MihomoApi.memoryInuse())
+    }
+
+    @Test
+    fun `parseConnections extracts uid, process, processPath, and sniffHost`() {
+        val raw = """
+            {
+              "uploadTotal": 10,
+              "downloadTotal": 20,
+              "connections": [
+                {
+                  "id": "v6-1",
+                  "upload": 10,
+                  "download": 20,
+                  "chains": ["DIRECT"],
+                  "metadata": {
+                    "host": "",
+                    "sniffHost": "sniffed.example.com",
+                    "destinationIP": "2606:4700:4700::1111",
+                    "destinationPort": "443",
+                    "sourceIP": "fdfe:dcba:9876::1",
+                    "sourcePort": "51234",
+                    "network": "tcp",
+                    "uid": 10234,
+                    "process": "Chrome",
+                    "processPath": "com.android.chrome"
+                  },
+                  "rule": "Match"
+                }
+              ]
+            }
+        """.trimIndent()
+        val snapshot = requireNotNull(MihomoApi.parseConnections(Json.parseToJsonElement(raw) as JsonObject))
+        val conn = snapshot.connections.single()
+        assertEquals("sniffed.example.com", conn.host)
+        assertEquals("sniffed.example.com", conn.sniffHost)
+        assertEquals(10234, conn.uid)
+        assertEquals("Chrome", conn.process)
+        assertEquals("com.android.chrome", conn.processPath)
+    }
+
+    @Test
+    fun `new REST endpoints dispatch expected methods, paths, and response parsing`() {
+        val captured = CopyOnWriteArrayList<CapturedRequest>()
+        val server = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0)
+        server.createContext("/") { exchange ->
+            val path = exchange.requestURI.rawPath
+            val query = exchange.requestURI.rawQuery?.let { "?$it" }.orEmpty()
+            val reqBody = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+            captured.add(
+                CapturedRequest(
+                    method = exchange.requestMethod,
+                    rawPath = path + query,
+                    auth = exchange.requestHeaders.getFirst("Authorization"),
+                    body = reqBody
+                )
+            )
+            val (code, resp) = when {
+                path == "/rules" -> 200 to """{"rules":[{"type":"MATCH","payload":"","proxy":"DIRECT"},{"type":"GEOIP","payload":"CN","proxy":"DIRECT"}]}"""
+                path == "/dns/query" -> 200 to """{"Status":0,"Answer":[{"data":"1.1.1.1"}]}"""
+                path.endsWith("/delay") -> 200 to """{"delay":88}"""
+                else -> 204 to ""
+            }
+            if (code == 204) {
+                exchange.sendResponseHeaders(204, -1)
+            } else {
+                val bytes = resp.toByteArray(Charsets.UTF_8)
+                exchange.sendResponseHeaders(code, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            exchange.close()
+        }
+        server.start()
+        servers.add(server)
+        ApiController.configureForTest(server.address.port, "tok-1")
+
+        assertTrue(MihomoApi.flushFakeIpCache())
+        assertTrue(MihomoApi.flushDnsCache())
+        assertTrue(MihomoApi.reloadGeo())
+        assertEquals(2, MihomoApi.fetchRulesCount())
+        assertTrue(MihomoApi.queryDns("example.com", "AAAA")?.contains("1.1.1.1") == true)
+        assertEquals(88, MihomoApi.testProxyDelay("HK 01", "https://www.gstatic.com/generate_204", 3000))
+        assertTrue(MihomoApi.patchConfigs(mapOf("mode" to "global", "allow-lan" to false, "mixed-port" to 7891)))
+
+        assertEquals("POST", captured[0].method)
+        assertEquals("/cache/fakeip/flush", captured[0].rawPath)
+        assertEquals("POST", captured[1].method)
+        assertEquals("/cache/dns/flush", captured[1].rawPath)
+        assertEquals("POST", captured[2].method)
+        assertEquals("/configs/geo", captured[2].rawPath)
+        assertEquals("GET", captured[3].method)
+        assertEquals("/rules", captured[3].rawPath)
+        assertTrue(captured[4].rawPath.startsWith("/dns/query?name=example.com&type=AAAA"))
+        assertTrue(captured[5].rawPath.startsWith("/proxies/HK%2001/delay?"))
+        assertEquals("PATCH", captured[6].method)
+        assertTrue(captured[6].body.contains("\"mode\":\"global\""))
     }
 }

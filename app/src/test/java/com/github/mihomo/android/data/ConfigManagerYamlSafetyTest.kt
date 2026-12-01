@@ -81,11 +81,47 @@ class ConfigManagerYamlSafetyTest {
     }
 
     @Test
-    fun `excessive YAML aliases above hardened cap are rejected safely`() {
+    fun `yaml 1_1 leading-zero numbers, sexagesimals, and bare dates stay strings`() {
+        val out = ConfigManager.sanitizeUserConfig(
+            """
+            proxies:
+              - name: reality-node
+                type: vless
+                server: example.com
+                port: 443
+                reality-opts:
+                  short-id: 01234567
+                  zero-padded: 0008
+                schedule: 12:34
+                release-date: 2026-12-01
+            """.trimIndent()
+        )
+        val parsed = YamlSupport.create().load<Map<String, Any?>>(out)!!
+        val proxy = (parsed["proxies"] as List<*>).first() as Map<*, *>
+        val reality = proxy["reality-opts"] as Map<*, *>
+        assertEquals("01234567", reality["short-id"])
+        assertEquals("0008", reality["zero-padded"])
+        assertEquals("12:34", proxy["schedule"])
+        assertEquals("2026-12-01", proxy["release-date"])
+        assertEquals(443, proxy["port"])
+    }
+
+    @Test
+    fun `legitimate template aliases under cap succeed while excessive aliases and billion laughs fail`() {
+        val legitAliases = buildString {
+            append("base: &tpl\n  type: select\n  proxies: [DIRECT]\n")
+            append("proxy-groups:\n")
+            for (i in 0 until 120) {
+                append("  - <<: *tpl\n    name: G$i\n")
+            }
+        }
+        val parsedLegit = YamlSupport.create().load<Map<String, Any?>>(legitAliases)
+        assertEquals(120, (parsedLegit["proxy-groups"] as List<*>).size)
+
         val bomb = buildString {
             append("base: &a [\"x\"]\n")
             append("proxies:\n")
-            for (i in 0 until 80) {
+            for (i in 0 until 600) {
                 append("  - *a\n")
             }
         }
@@ -95,6 +131,17 @@ class ConfigManagerYamlSafetyTest {
         assertNotNull(ConfigManager.validateConfigStructure(bomb))
         assertThrows(IllegalArgumentException::class.java) {
             ConfigManager.sanitizeUserConfig(bomb)
+        }
+
+        val billionLaughs = buildString {
+            append("a0: &a0 [\"leaf\"]\n")
+            for (level in 1..20) {
+                append("a").append(level).append(": &a").append(level)
+                    .append(" [*a").append(level - 1).append(", *a").append(level - 1).append("]\n")
+            }
+        }
+        assertThrows(YAMLException::class.java) {
+            YamlSupport.create().load<Any?>(billionLaughs)
         }
     }
 }

@@ -17,14 +17,7 @@ internal object ConfigValidation {
     private val WHITESPACE_REGEX = Regex("""\s+""")
     private val BASE64_BODY_REGEX = Regex("""^[A-Za-z0-9+/=_-]+$""")
     private val YAML_EXT_REGEX = Regex("""(?i)\.(yaml|yml|txt)$""")
-    private val FLOW_PROTECTED_PAIR_REGEX = Regex(
-        """(?i)(?:["']?(?:mode|log-level|ipv6|mixed-port|port|socks-port|redir-port|tproxy-port|""" +
-            """allow-lan|bind-address|external-controller|external-controller-cors|secret|""" +
-            """external-controller-unix|external-controller-pipe|external-doh|authentication|""" +
-            """skip-auth-prefixes|lan-allowed-ips|lan-disallowed-ips|external-ui|external-ui-name|""" +
-            """external-ui-url|tun|dns|interface-name|routing-mark|geodata-mode|geo-auto-update|""" +
-            """geox-url|listeners|sub-rules|tunnels)["']?\s*:\s*(?:\{[^{}]*\}|\[[^\[\]]*\]|"[^"]*"|'[^']*'|[^,{}\n]+)\s*,?\s*)"""
-    )
+    private val WINDOWS_DRIVE_REGEX = Regex("""^[A-Za-z]:""")
 
     private val HTML_ERROR_INDICATORS = listOf(
         "<!doctype html", "<html", "<head>", "cf-browser-verification"
@@ -38,6 +31,7 @@ internal object ConfigValidation {
         "socks-port", "redir-port", "tproxy-port", "dns", "tun", "hosts",
         "sniffer", "listeners", "sub-rules", "tunnels"
     )
+    private val PROVIDER_SECTION_KEYS = listOf("proxy-providers", "rule-providers")
     private val PROTECTED_TOP_LEVEL_KEYS = setOf(
         "mode", "log-level", "ipv6", "mixed-port", "port", "socks-port",
         "redir-port", "tproxy-port", "allow-lan", "bind-address",
@@ -47,9 +41,30 @@ internal object ConfigValidation {
         "external-ui", "external-ui-name", "external-ui-url",
         "tun", "dns", "tls", "profile", "experimental", "ebpf",
         "interface-name", "routing-mark",
-        "geodata-mode", "geo-auto-update", "geox-url",
-        "listeners", "sub-rules", "tunnels"
+        "geodata-mode", "geodata-loader", "geo-auto-update", "geox-url",
+        "listeners", "tunnels"
     )
+
+    internal fun isProtectedTopLevelKey(key: String): Boolean =
+        key.trim().lowercase(Locale.ROOT) in PROTECTED_TOP_LEVEL_KEYS
+
+    internal fun isSafeProviderRelativePath(rawPath: String): Boolean {
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isISOControl() }) return false
+        if (trimmed.startsWith("/") || trimmed.startsWith("\\") || WINDOWS_DRIVE_REGEX.containsMatchIn(trimmed)) {
+            return false
+        }
+        val normalized = trimmed.replace('\\', '/')
+        val segments = normalized.split('/')
+        var hasNamedSegment = false
+        for (segment in segments) {
+            if (segment == "..") return false
+            if (segment.isNotEmpty() && segment != ".") {
+                hasNamedSegment = true
+            }
+        }
+        return hasNamedSegment
+    }
 
     /**
      * Resolves a subscription response or imported file into a plain Clash/Mihomo YAML mapping string.
@@ -113,7 +128,7 @@ internal object ConfigValidation {
     }
 
     /** Deep structural validation supporting both canonical and legacy Clash top-level keys. */
-    fun validateConfigStructure(content: String): String? {
+    fun validateConfigStructure(content: String, allowPrivateHosts: Boolean = false): String? {
         val (firstDoc, hasExtraDocs) = try {
             val docs = YamlSupport.create().loadAll(content).iterator()
             val first = if (docs.hasNext()) docs.next() else null
@@ -127,7 +142,56 @@ internal object ConfigValidation {
         validateProxiesSection(firstDoc)?.let { return it }
         validateGroupsSection(firstDoc)?.let { return it }
         validateRulesSection(firstDoc)?.let { return it }
+        validateProvidersSections(firstDoc, allowPrivateHosts)?.let { return it }
         return null
+    }
+
+    private fun validateProvidersSections(root: Map<*, *>, allowPrivateHosts: Boolean): String? {
+        for (sectionKey in PROVIDER_SECTION_KEYS) {
+            val section = root[sectionKey] ?: continue
+            if (section !is Map<*, *>) return "$sectionKey 段不是键值映射"
+            for ((rawName, rawCfg) in section) {
+                val provName = rawName?.toString()?.trim().orEmpty().ifBlank { "unnamed" }
+                val cfg = rawCfg as? Map<*, *> ?: return "$sectionKey「$provName」不是键值映射"
+                validateSingleProvider(sectionKey, provName, cfg, allowPrivateHosts)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun validateSingleProvider(
+        sectionKey: String,
+        provName: String,
+        cfg: Map<*, *>,
+        allowPrivateHosts: Boolean
+    ): String? {
+        val type = cfg["type"]?.toString()?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val url = cfg["url"]?.toString()?.trim()
+        val path = cfg["path"]?.toString()?.trim()
+        return when {
+            type == "http" || !url.isNullOrBlank() -> {
+                if (url.isNullOrBlank()) {
+                    "$sectionKey「$provName」缺少有效的 url"
+                } else if (runCatching { requireSecureRemoteUrl(url, allowPrivateHosts) }.isFailure) {
+                    "$sectionKey「$provName」包含不安全的远程地址"
+                } else if (!path.isNullOrBlank() && !isSafeProviderRelativePath(path)) {
+                    "$sectionKey「$provName」包含越界的文件路径"
+                } else {
+                    null
+                }
+            }
+            type == "file" -> {
+                if (path.isNullOrBlank() || !isSafeProviderRelativePath(path)) {
+                    "$sectionKey「$provName」包含越界或无效的本地文件路径"
+                } else {
+                    null
+                }
+            }
+            !path.isNullOrBlank() && !isSafeProviderRelativePath(path) -> {
+                "$sectionKey「$provName」包含越界的文件路径"
+            }
+            else -> null
+        }
     }
 
     private fun validateProxiesSection(root: Map<*, *>): String? {
@@ -318,10 +382,43 @@ internal object ConfigValidation {
         return sanitizeExtractedName(host?.removePrefix("www.")?.substringBefore(':'))
     }
 
+    /**
+     * Whitelisted extraction of `dns.nameserver-policy` from a user/subscription YAML config.
+     * Every domain/rule key and DNS server value is sanitized so user policies can be safely
+     * merged into the runtime-managed `dns:` header without allowing arbitrary DNS takeover.
+     */
+    fun extractSafeNameserverPolicy(raw: String): Map<String, List<String>> {
+        val yaml = YamlSupport.create()
+        val parsed = loadFirstYamlDocument(yaml, raw)
+        val root = (parsed as? ParsedDocResult.Loaded)?.doc as? Map<*, *> ?: return emptyMap()
+        val dnsEntry = root.entries.firstOrNull {
+            it.key?.toString()?.trim()?.equals("dns", ignoreCase = true) == true
+        }?.value as? Map<*, *> ?: return emptyMap()
+        val policyEntry = dnsEntry.entries.firstOrNull {
+            it.key?.toString()?.trim()?.equals("nameserver-policy", ignoreCase = true) == true
+        }?.value as? Map<*, *> ?: return emptyMap()
+
+        val result = LinkedHashMap<String, List<String>>()
+        for ((rawKey, rawVal) in policyEntry) {
+            val safeKey = rawKey?.toString()?.let(ConfigSanitizer::sanitizeNameserverPolicyKey) ?: continue
+            val rawServers = when (rawVal) {
+                is String -> listOf(rawVal)
+                is List<*> -> rawVal.mapNotNull { it?.toString() }
+                else -> emptyList()
+            }
+            val safeServers = ConfigSanitizer.sanitizeDnsServerEntries(rawServers)
+            if (safeServers.isNotEmpty()) {
+                result[safeKey] = safeServers
+            }
+        }
+        return result
+    }
+
     fun sanitizeUserConfig(
         raw: String,
         overrides: ConfigOverrides = ConfigOverrides(),
-        blockThirdPartyDns: Boolean = false
+        blockThirdPartyDns: Boolean = false,
+        allowPrivateHosts: Boolean = false
     ): String {
         val yaml = YamlSupport.create()
         return when (val parsed = loadFirstYamlDocument(yaml, raw)) {
@@ -331,15 +428,15 @@ internal object ConfigValidation {
                     LogRepository.addLog("warning", "检测到多文档 YAML 订阅，已丢弃后续文档以防配置注入")
                 }
                 val doc = parsed.doc
-                if (doc !is Map<*, *>) {
+                val merged = if (doc !is Map<*, *>) {
                     Log.w(TAG, "Top-level config YAML is not a map; replacing with sanitized minimal map")
-                    val minimal = applyOverridesToMap(LinkedHashMap(), overrides, blockThirdPartyDns)
-                    yaml.dump(minimal)
+                    applyOverridesToMap(LinkedHashMap(), overrides, blockThirdPartyDns)
                 } else {
                     val sanitized = stripProtectedKeys(doc)
-                    val merged = applyOverridesToMap(sanitized, overrides, blockThirdPartyDns)
-                    yaml.dump(merged)
+                    sanitizeProvidersInMap(sanitized, allowPrivateHosts)
+                    applyOverridesToMap(sanitized, overrides, blockThirdPartyDns)
                 }
+                if (merged.isEmpty()) "" else yaml.dump(merged)
             }
             is ParsedDocResult.ParseError -> {
                 Log.w(TAG, "Structural YAML sanitization failed; rejecting malformed config (Fail-Closed)")
@@ -361,7 +458,7 @@ internal object ConfigValidation {
             val hasExtra = runCatching { hasAdditionalDocument(docs) }.getOrDefault(true)
             ParsedDocResult.Loaded(first, hasExtra)
         } catch (t: Throwable) {
-            Log.w(TAG, "Structural config sanitization failed, falling back to text filter", t)
+            Log.w(TAG, "Structural config sanitization failed", t)
             ParsedDocResult.ParseError
         }
     }
@@ -370,10 +467,44 @@ internal object ConfigValidation {
         val sanitized = LinkedHashMap<String, Any?>()
         for ((key, value) in source) {
             val keyStr = key?.toString() ?: continue
-            if (keyStr.trim().lowercase(Locale.ROOT) in PROTECTED_TOP_LEVEL_KEYS) continue
+            if (isProtectedTopLevelKey(keyStr)) continue
             sanitized[keyStr] = value
         }
         return sanitized
+    }
+
+    private fun sanitizeProvidersInMap(
+        target: LinkedHashMap<String, Any?>,
+        allowPrivateHosts: Boolean
+    ) {
+        for (sectionKey in PROVIDER_SECTION_KEYS) {
+            val rawSection = target[sectionKey] ?: continue
+            if (rawSection !is Map<*, *>) {
+                target.remove(sectionKey)
+                continue
+            }
+            val cleanSection = LinkedHashMap<String, Any?>()
+            for ((rawName, rawCfg) in rawSection) {
+                val provName = rawName?.toString() ?: continue
+                val cfg = rawCfg as? Map<*, *>
+                val problem = if (cfg == null) {
+                    "$sectionKey「$provName」格式无效"
+                } else {
+                    validateSingleProvider(sectionKey, provName, cfg, allowPrivateHosts)
+                }
+                if (problem != null) {
+                    Log.w(TAG, "Stripped unsafe provider entry: $problem")
+                    LogRepository.addLog("warning", "已拦截不安全的 Provider 配置：$problem")
+                } else {
+                    cleanSection[provName] = rawCfg
+                }
+            }
+            if (cleanSection.isEmpty()) {
+                target.remove(sectionKey)
+            } else {
+                target[sectionKey] = cleanSection
+            }
+        }
     }
 
     private fun applyOverridesToMap(
@@ -415,138 +546,5 @@ internal object ConfigValidation {
             }
         }
         target["hosts"] = hosts
-    }
-
-    /**
-     * Hardened text fallback: enforces base-indent awareness (blocks uniform-indented keys while keeping
-     * deeper nested node properties like `port:`), strips top-level flow `{...}` protected keys, and
-     * truncates after any second `---` YAML document boundary.
-     */
-    internal fun sanitizeUserConfigByText(raw: String): String {
-        val singleDocLines = extractFirstDocumentLines(raw)
-        val baseIndent = detectBaseIndent(singleDocLines)
-        val builder = StringBuilder()
-        var skipBlock = false
-        var flowBraceDepth = 0
-        for (line in singleDocLines) {
-            val indent = lineIndent(line)
-            val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
-                if (!skipBlock) builder.appendLine(line)
-                continue
-            }
-            if (flowBraceDepth > 0) {
-                flowBraceDepth = updateFlowDepth(flowBraceDepth, trimmed)
-                builder.appendLine(stripFlowProtectedKeys(line))
-                continue
-            }
-            if (indent <= baseIndent && !trimmed.startsWith("-")) {
-                if (trimmed.startsWith("{")) {
-                    skipBlock = false
-                    flowBraceDepth = updateFlowDepth(0, trimmed)
-                    builder.appendLine(stripFlowProtectedKeys(line))
-                    continue
-                }
-                skipBlock = isProtectedTopLevelKeyLine(trimmed)
-            }
-            if (!skipBlock) {
-                builder.appendLine(line)
-            }
-        }
-        return builder.toString()
-    }
-
-    private fun isProtectedTopLevelKeyLine(trimmed: String): Boolean {
-        if (!trimmed.contains(':')) return false
-        val key = trimmed.substringBefore(':').trim().trim('"', '\'')
-        return key.lowercase(Locale.ROOT) in PROTECTED_TOP_LEVEL_KEYS
-    }
-
-    private fun updateFlowDepth(currentDepth: Int, trimmed: String): Int {
-        var depth = currentDepth
-        for (ch in trimmed) {
-            when (ch) {
-                '{' -> depth++
-                '}' -> depth = (depth - 1).coerceAtLeast(0)
-            }
-        }
-        return depth
-    }
-
-    private fun extractFirstDocumentLines(raw: String): List<String> {
-        val result = mutableListOf<String>()
-        var seenContent = false
-        for (line in raw.lineSequence()) {
-            val trimmed = line.trim()
-            if (trimmed == "---" || trimmed == "...") {
-                if (seenContent) break else continue
-            }
-            if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
-                seenContent = true
-            }
-            result += line
-        }
-        return result
-    }
-
-    private fun detectBaseIndent(lines: List<String>): Int {
-        var minIndent = Int.MAX_VALUE
-        for (line in lines) {
-            val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
-            val indent = lineIndent(line)
-            if (indent < minIndent) minIndent = indent
-            if (minIndent == 0) return 0
-        }
-        return if (minIndent == Int.MAX_VALUE) 0 else minIndent
-    }
-
-    private fun lineIndent(line: String): Int {
-        var count = 0
-        for (ch in line) {
-            if (ch == ' ' || ch == '\t') count++ else break
-        }
-        return count
-    }
-
-    private fun stripFlowProtectedKeys(line: String): String {
-        val cleaned = FLOW_PROTECTED_PAIR_REGEX.replace(line, "")
-        return cleaned.replace(Regex("""\{\s*,\s*"""), "{").replace(Regex(""",\s*\}"""), "}")
-    }
-
-    fun injectDnsRejectRuleTextually(text: String): String {
-        val rule = ConfigManager.buildDnsRejectRule()
-        val lines = text.lines()
-        val rulesIndex = findRulesLineIndex(lines)
-        if (rulesIndex == -1) {
-            val builder = StringBuilder(text)
-            if (builder.isNotEmpty() && !builder.endsWith("\n")) builder.append('\n')
-            builder.append("rules:\n")
-            builder.append("  - ").append(rule).append('\n')
-            return builder.toString()
-        }
-        val rulesIndent = " ".repeat(lineIndent(lines[rulesIndex]))
-        val builder = StringBuilder()
-        for ((i, line) in lines.withIndex()) {
-            builder.append(line).append('\n')
-            if (i == rulesIndex) {
-                builder.append(rulesIndent).append("  - ").append(rule).append('\n')
-            }
-        }
-        val result = builder.toString()
-        return if (result.endsWith("\n\n") && text.endsWith("\n")) result.dropLast(1) else result
-    }
-
-    private fun findRulesLineIndex(lines: List<String>): Int {
-        val baseIndent = detectBaseIndent(lines)
-        for (i in lines.indices) {
-            val line = lines[i]
-            val trimmed = line.trim()
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
-            if (lineIndent(line) > baseIndent) continue
-            val key = trimmed.substringBefore(':').trim().trim('"', '\'')
-            if (key.equals("rules", ignoreCase = true)) return i
-        }
-        return -1
     }
 }

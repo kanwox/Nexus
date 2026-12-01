@@ -9,6 +9,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -19,7 +20,9 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -188,17 +191,34 @@ object ApiController {
 }
 
 /** Structured access to the core's REST API (external-controller on loopback, Bearer secret). */
+@Suppress("TooManyFunctions")
 object MihomoApi {
     private const val TAG = "MihomoApi"
     private const val MAX_ERROR_BODY_CHARS = 256
     private const val PROVIDER_READ_TIMEOUT_SECONDS = 30L
     private const val PROVIDER_CALL_TIMEOUT_SECONDS = 35L
+    private const val DELAY_READ_TIMEOUT_SECONDS = 12L
+    private const val DELAY_CALL_TIMEOUT_SECONDS = 15L
     private const val MIN_PORT = 1
     private const val MAX_PORT = 65535
+    private const val MAX_VALID_DELAY_MS = 65534
+    private const val MIN_DELAY_TIMEOUT_MS = 500
+    private const val MAX_DELAY_TIMEOUT_MS = 30_000
+    private const val MEMORY_CACHE_TTL_MS = 5_000L
+    private const val MAX_MEMORY_LINE_BYTES = 16 * 1024
+    private const val MAX_DNS_QUERY_RESPONSE_BYTES = 256L * 1024L
+    internal const val DEFAULT_DELAY_TEST_URL = "https://www.gstatic.com/generate_204"
+    internal const val DEFAULT_DELAY_TEST_TIMEOUT_MS = 5_000
 
     private const val MAX_API_RESPONSE_BYTES = 16L * 1024L * 1024L
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    @Volatile
+    private var cachedMemoryInuse: Long? = null
+
+    @Volatile
+    private var cachedMemoryUpdatedAtMs: Long = 0L
 
     internal val client: OkHttpClient by lazy {
         NetworkClients.loopbackClient(
@@ -209,15 +229,23 @@ object MihomoApi {
     }
 
     /**
-     * Dedicated client for provider updates (`PUT /providers/...`), sharing [client]'s dispatcher
-     * and connection pool while relaxing read/call timeouts to 30s/35s because the core fetches
-     * remote provider payloads synchronously during the HTTP request.
+     * Dedicated client for provider updates (`PUT /providers/...`) and Geo hot-reload (`POST /configs/geo`),
+     * sharing [client]'s dispatcher and connection pool while relaxing read/call timeouts to 30s/35s.
      */
     internal val providerUpdateClient: OkHttpClient by lazy {
         client.newBuilder()
             .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(PROVIDER_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .callTimeout(PROVIDER_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /** Dedicated client for single-proxy delay tests (`GET /proxies/{name}/delay`) with a 12s/15s cap. */
+    private val delayTestClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(DELAY_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .callTimeout(DELAY_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .build()
     }
 
@@ -298,14 +326,25 @@ object MihomoApi {
         val chains: List<String>,
         val uploadBytes: Long,
         val downloadBytes: Long,
-        val startMs: Long
+        val startMs: Long,
+        val uid: Int = 0,
+        val process: String = "",
+        val processPath: String = "",
+        val sniffHost: String = ""
     )
 
     data class ConnectionsSnapshot(
         val connections: List<ApiConnection>,
         val uploadTotal: Long,
-        val downloadTotal: Long
+        val downloadTotal: Long,
+        val memory: Long? = null
     )
+
+    internal sealed class ProxyDelayProbeResult {
+        data class Success(val delayMs: Int) : ProxyDelayProbeResult()
+        data object Timeout : ProxyDelayProbeResult()
+        data object Unavailable : ProxyDelayProbeResult()
+    }
 
     data class ApiProvider(
         val name: String,
@@ -381,14 +420,174 @@ object MihomoApi {
 
     fun patchConfigs(body: JsonObject): Boolean = patchConfigsResult(body).isSuccess
 
+    fun patchConfigs(fields: Map<String, Any>): Boolean =
+        patchConfigsResult(mapToJsonObject(fields)).isSuccess
+
     fun patchModeResult(mode: String): Result<Unit> =
         patchConfigsResult(buildJsonObject { put("mode", mode) })
 
     fun patchMode(mode: String): Boolean = patchModeResult(mode).isSuccess
 
+    /**
+     * Returns the core's heap-in-use bytes.
+     *
+     * Prefers the live `memory` value pushed inside `/connections` snapshots when fresh
+     * (within [MEMORY_CACHE_TTL_MS]); otherwise reads the first NDJSON line from the
+     * streaming `GET /memory` endpoint and immediately closes/cancels the stream so it
+     * never blocks until the HTTP read timeout.
+     */
     fun memoryInuse(): Long? {
-        val obj = getJson("memory") ?: return null
-        return obj.long("inuse")
+        if (!ApiController.isReady) return null
+        val cached = cachedMemoryInuse
+        val ageMs = System.currentTimeMillis() - cachedMemoryUpdatedAtMs
+        if (cached != null && ageMs in 0L..MEMORY_CACHE_TTL_MS) {
+            return cached
+        }
+        return fetchFirstMemoryStreamSample()
+    }
+
+    internal fun resetMemoryCacheForTest() {
+        cachedMemoryInuse = null
+        cachedMemoryUpdatedAtMs = 0L
+    }
+
+    private fun updateCachedMemoryInuse(bytes: Long) {
+        if (bytes >= 0L) {
+            cachedMemoryInuse = bytes
+            cachedMemoryUpdatedAtMs = System.currentTimeMillis()
+        }
+    }
+
+    private fun fetchFirstMemoryStreamSample(): Long? {
+        val call = try {
+            client.newCall(requestBuilder("memory").build())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            return null
+        }
+        return try {
+            call.execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val firstLine = readFirstNonBlankLineCapped(response.body.byteStream(), MAX_MEMORY_LINE_BYTES)
+                call.cancel()
+                if (firstLine == null) return@use null
+                val obj = json.parseToJsonElement(firstLine) as? JsonObject ?: return@use null
+                val inuse = obj.long("inuse") ?: return@use null
+                updateCachedMemoryInuse(inuse)
+                inuse
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { call.cancel() }
+        }
+    }
+
+    fun flushFakeIpCache(): Boolean =
+        executeWrite("flushFakeIpCache") {
+            requestBuilder("cache", "fakeip", "flush")
+                .post(byteArrayOf().toRequestBody(jsonBody))
+                .build()
+        }.isSuccess
+
+    fun flushDnsCache(): Boolean =
+        executeWrite("flushDnsCache") {
+            requestBuilder("cache", "dns", "flush")
+                .post(byteArrayOf().toRequestBody(jsonBody))
+                .build()
+        }.isSuccess
+
+    fun queryDns(name: String, type: String = "A"): String? {
+        val snap = ApiController.snapshot() ?: return null
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) return null
+        val cleanType = type.trim().ifBlank { "A" }.uppercase(Locale.ROOT)
+        val url = buildEndpointUrlForPort(snap.port, "dns", "query")
+            .newBuilder()
+            .addQueryParameter("name", cleanName)
+            .addQueryParameter("type", cleanType)
+            .build()
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${snap.secret}")
+            .build()
+        return try {
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                ConfigManager.readBodyCapped(response, MAX_DNS_QUERY_RESPONSE_BYTES, "Empty DNS response")
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun testProxyDelay(
+        proxyName: String,
+        url: String = DEFAULT_DELAY_TEST_URL,
+        timeoutMs: Int = DEFAULT_DELAY_TEST_TIMEOUT_MS
+    ): Int? = when (val probe = probeProxyDelay(proxyName, url, timeoutMs)) {
+        is ProxyDelayProbeResult.Success -> probe.delayMs
+        ProxyDelayProbeResult.Timeout,
+        ProxyDelayProbeResult.Unavailable -> null
+    }
+
+    internal fun probeProxyDelay(
+        proxyName: String,
+        url: String = DEFAULT_DELAY_TEST_URL,
+        timeoutMs: Int = DEFAULT_DELAY_TEST_TIMEOUT_MS
+    ): ProxyDelayProbeResult {
+        val snap = ApiController.snapshot() ?: return ProxyDelayProbeResult.Unavailable
+        val cleanName = proxyName.trim()
+        if (cleanName.isEmpty()) return ProxyDelayProbeResult.Unavailable
+        val safeTimeout = timeoutMs.coerceIn(MIN_DELAY_TIMEOUT_MS, MAX_DELAY_TIMEOUT_MS)
+        val endpointUrl = buildEndpointUrlForPort(snap.port, "proxies", cleanName, "delay")
+            .newBuilder()
+            .addQueryParameter("url", url.trim().ifBlank { DEFAULT_DELAY_TEST_URL })
+            .addQueryParameter("timeout", safeTimeout.toString())
+            .build()
+        val request = Request.Builder()
+            .url(endpointUrl)
+            .header("Authorization", "Bearer ${snap.secret}")
+            .build()
+        return try {
+            delayTestClient.newCall(request).execute().use { response ->
+                interpretDelayResponse(response.code, response)
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            ProxyDelayProbeResult.Unavailable
+        }
+    }
+
+    private fun interpretDelayResponse(code: Int, response: okhttp3.Response): ProxyDelayProbeResult {
+        if (code == 404) return ProxyDelayProbeResult.Unavailable
+        if (!response.isSuccessful) return ProxyDelayProbeResult.Timeout
+        val text = ConfigManager.readBodyCapped(response, MAX_DNS_QUERY_RESPONSE_BYTES, "Empty delay response")
+        val obj = json.parseToJsonElement(text) as? JsonObject ?: return ProxyDelayProbeResult.Timeout
+        val delay = obj.long("delay")?.toInt()
+        return if (delay != null && delay in 1..MAX_VALID_DELAY_MS) {
+            ProxyDelayProbeResult.Success(delay)
+        } else {
+            ProxyDelayProbeResult.Timeout
+        }
+    }
+
+    fun reloadGeo(): Boolean =
+        executeWrite("reloadGeo", providerUpdateClient) {
+            requestBuilder("configs", "geo")
+                .post(byteArrayOf().toRequestBody(jsonBody))
+                .build()
+        }.isSuccess
+
+    fun fetchRulesCount(): Int? {
+        val obj = getJson("rules") ?: return null
+        return obj.arr("rules")?.size
     }
 
     fun proxyProviders(): List<ApiProvider> {
@@ -482,10 +681,15 @@ object MihomoApi {
         val list = obj.arr("connections").orEmpty().mapNotNull { element ->
             parseConnectionElement(element)
         }
+        val memory = obj.long("memory")
+        if (memory != null && memory >= 0L) {
+            updateCachedMemoryInuse(memory)
+        }
         return ConnectionsSnapshot(
             connections = list,
             uploadTotal = obj.long("uploadTotal") ?: 0L,
-            downloadTotal = obj.long("downloadTotal") ?: 0L
+            downloadTotal = obj.long("downloadTotal") ?: 0L,
+            memory = memory
         )
     }
 
@@ -494,10 +698,12 @@ object MihomoApi {
         val id = item.str("id")?.takeIf { it.isNotBlank() } ?: return null
         val meta = item.obj("metadata")
         val host = meta?.str("host").orEmpty()
+        val sniffHost = meta?.str("sniffHost").orEmpty()
         val destIp = meta?.str("destinationIP").orEmpty()
-        val displayHost = host.ifBlank { destIp }
+        val displayHost = host.ifBlank { sniffHost }.ifBlank { destIp }
         val chains = item.arr("chains").orEmpty().mapNotNull { it.asNonNullString() }
         val network = (meta?.str("network") ?: "tcp").ifBlank { "tcp" }.uppercase(Locale.ROOT)
+        val uid = meta?.long("uid")?.takeIf { it in 1L..Int.MAX_VALUE.toLong() }?.toInt() ?: 0
         return ApiConnection(
             id = id,
             host = displayHost,
@@ -511,7 +717,11 @@ object MihomoApi {
             chains = chains,
             uploadBytes = item.long("upload") ?: 0L,
             downloadBytes = item.long("download") ?: 0L,
-            startMs = item.str("start")?.let(::parseIsoTime) ?: 0L
+            startMs = item.str("start")?.let(::parseIsoTime) ?: 0L,
+            uid = uid,
+            process = meta?.str("process").orEmpty(),
+            processPath = meta?.str("processPath").orEmpty(),
+            sniffHost = sniffHost
         )
     }
 
@@ -579,4 +789,45 @@ object MihomoApi {
             }
         }
     }
+}
+
+private fun readFirstNonBlankLineCapped(stream: InputStream, maxBytes: Int): String? {
+    val lineBuffer = ByteArrayOutputStream(256)
+    var totalRead = 0
+    while (totalRead < maxBytes) {
+        val next = stream.read()
+        if (next < 0) break
+        totalRead++
+        if (next == '\n'.code) {
+            val line = lineBuffer.toByteArray().toString(Charsets.UTF_8).trim()
+            if (line.isNotEmpty()) return line
+            lineBuffer.reset()
+        } else if (next != '\r'.code) {
+            lineBuffer.write(next)
+        }
+    }
+    return lineBuffer.toByteArray().toString(Charsets.UTF_8).trim().takeIf { it.isNotEmpty() }
+}
+
+private fun mapToJsonObject(fields: Map<String, Any>): JsonObject = buildJsonObject {
+    for ((key, value) in fields) {
+        put(key, anyValueToJsonElement(value))
+    }
+}
+
+private fun anyValueToJsonElement(value: Any?): JsonElement = when (value) {
+    null -> JsonNull
+    is JsonElement -> value
+    is Boolean -> JsonPrimitive(value)
+    is Number -> JsonPrimitive(value)
+    is String -> JsonPrimitive(value)
+    is Iterable<*> -> buildJsonArray {
+        for (item in value) add(anyValueToJsonElement(item))
+    }
+    is Map<*, *> -> buildJsonObject {
+        for ((k, v) in value) {
+            if (k != null) put(k.toString(), anyValueToJsonElement(v))
+        }
+    }
+    else -> JsonPrimitive(value.toString())
 }

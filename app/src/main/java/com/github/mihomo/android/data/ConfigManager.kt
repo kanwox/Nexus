@@ -17,14 +17,12 @@ import okhttp3.Request
 import okhttp3.Response
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.TimeUnit
 
 data class ProfileItem(
     val id: String,
@@ -75,29 +73,90 @@ object ConfigManager {
     private const val MAX_LISTEN_PORT = 65535
     private const val MIN_MIXED_PORT = 1024
     private const val FALLBACK_NAME_MOD = 1000
-    private const val SUBSCRIPTION_USER_AGENT = "ClashMeta/1.18.0 Mihomo/1.18.0 Clash/1.0.0"
+    internal const val SUBSCRIPTION_USER_AGENT = "ClashMeta/1.19.20 Mihomo/1.19.20 Clash/1.0.0"
 
     private val prepareLock = Mutex()
     private val profileLocks = ConcurrentHashMap<String, Mutex>()
+    private val proxyClients = ConcurrentHashMap<Int, OkHttpClient>()
 
     private fun profileLock(id: String): Mutex = profileLocks.computeIfAbsent(id) { Mutex() }
+
+    private fun allowPrivateHosts(): Boolean =
+        runCatching {
+            val app = com.github.kr328.clash.common.Global.application
+            SettingsManager(app).allowPrivateSubscriptionHosts
+        }.getOrDefault(false)
 
     private val httpClient: OkHttpClient by lazy {
         NetworkClients.directClient(
             connectTimeoutSec = 15,
             readTimeoutSec = 30,
             callTimeoutSec = 60,
-            allowPrivateSupplier = {
-                runCatching {
-                    val app = com.github.kr328.clash.common.Global.application
-                    SettingsManager(app).allowPrivateSubscriptionHosts
-                }.getOrDefault(false)
-            }
+            allowPrivateSupplier = ::allowPrivateHosts
         )
     }
 
+    private fun localProxyClient(port: Int): OkHttpClient {
+        proxyClients[port]?.let { return it }
+        synchronized(proxyClients) {
+            proxyClients[port]?.let { return it }
+            val client = NetworkClients.localProxyClient(
+                port = port,
+                connectTimeoutSec = 15,
+                readTimeoutSec = 30,
+                callTimeoutSec = 60,
+                allowPrivateSupplier = ::allowPrivateHosts
+            )
+            proxyClients.keys.filter { it != port }.forEach { proxyClients.remove(it) }
+            proxyClients[port] = client
+            return client
+        }
+    }
+
+    private fun <T> executeSubscriptionRequest(
+        context: Context,
+        request: Request,
+        handler: (Response) -> T
+    ): T {
+        val settings = SettingsManager(context)
+        val mixedPort = settings.mixedPort
+        val vpnRunning = runCatching {
+            com.github.mihomo.android.service.MihomoVpnService.vpnState.value.status ==
+                com.github.mihomo.android.service.VpnState.Status.RUNNING
+        }.getOrDefault(false)
+        val clients = if (vpnRunning && mixedPort in 1..MAX_LISTEN_PORT) {
+            listOf(localProxyClient(mixedPort), httpClient)
+        } else {
+            listOf(httpClient)
+        }
+        var lastError: Throwable? = null
+        for ((idx, client) in clients.withIndex()) {
+            val attempt = executeSingleSubscriptionAttempt(client, request, handler)
+            if (attempt.isSuccess) return attempt.getOrThrow()
+            lastError = attempt.exceptionOrNull()
+            if (idx + 1 < clients.size) {
+                Log.w(TAG, "Subscription request failed via client #$idx; trying fallback client", lastError)
+            }
+        }
+        throw lastError ?: IOException("Subscription request failed")
+    }
+
+    private fun <T> executeSingleSubscriptionAttempt(
+        client: OkHttpClient,
+        request: Request,
+        handler: (Response) -> T
+    ): Result<T> = try {
+        Result.success(client.newCall(request).execute().use(handler))
+    } catch (e: SsrfBlockedException) {
+        throw e
+    } catch (e: CancellationException) {
+        throw e
+    } catch (t: Throwable) {
+        Result.failure(t)
+    }
+
     /**
-     * Writes via a unique temp file + atomic move so a crash or concurrent write can never
+     * Writes via a unique temp file + fsync + atomic move so a crash or concurrent write can never
      * corrupt or truncate the destination file.
      */
     internal fun writeTextAtomic(file: File, content: String) {
@@ -105,7 +164,11 @@ object ConfigManager {
             ?: throw IOException("Missing parent directory for ${file.path}")
         val tmp = File.createTempFile("${file.name}.", ".tmp", parent)
         try {
-            tmp.writeText(content, Charsets.UTF_8)
+            FileOutputStream(tmp).use { fos ->
+                fos.write(content.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
             ProfileStore.moveReplacingFile(tmp, file)
         } finally {
             if (tmp.exists()) tmp.delete()
@@ -155,8 +218,8 @@ object ConfigManager {
     internal fun isValidSubscriptionPayload(content: String): Boolean =
         ConfigValidation.isValidSubscriptionPayload(content)
 
-    internal fun validateConfigStructure(content: String): String? =
-        ConfigValidation.validateConfigStructure(content)
+    internal fun validateConfigStructure(content: String, allowPrivateHosts: Boolean = false): String? =
+        ConfigValidation.validateConfigStructure(content, allowPrivateHosts)
 
     internal fun extractProfileName(name: String?, response: Response?, body: String, url: String): String =
         ConfigValidation.extractProfileName(name, response, body, url)
@@ -205,13 +268,14 @@ object ConfigManager {
         name: String
     ): Result<ProfileItem> = withContext(Dispatchers.IO) {
         try {
-            requireSecureRemoteUrl(url, SettingsManager(context).allowPrivateSubscriptionHosts)
+            val allowPrivate = SettingsManager(context).allowPrivateSubscriptionHosts
+            requireSecureRemoteUrl(url, allowPrivate)
             val request = Request.Builder()
                 .url(url)
                 .header("User-Agent", SUBSCRIPTION_USER_AGENT)
                 .build()
 
-            val downloaded = httpClient.newCall(request).execute().use { response ->
+            val downloaded = executeSubscriptionRequest(context, request) { response ->
                 if (!response.isSuccessful) {
                     error("HTTP 错误: ${response.code} ${response.message}")
                 }
@@ -226,7 +290,7 @@ object ConfigManager {
             }
 
             val (resolvedYaml, resolvedName, userInfo) = downloaded
-            validateConfigStructure(resolvedYaml)?.let { reason ->
+            validateConfigStructure(resolvedYaml, allowPrivate)?.let { reason ->
                 error("订阅配置结构有误：$reason")
             }
 
@@ -270,7 +334,8 @@ object ConfigManager {
         name: String,
         url: String
     ): Result<ProfileItem> = try {
-        requireSecureRemoteUrl(url, SettingsManager(context).allowPrivateSubscriptionHosts)
+        val allowPrivate = SettingsManager(context).allowPrivateSubscriptionHosts
+        requireSecureRemoteUrl(url, allowPrivate)
         val file = ProfileStore.profileFile(context, id) ?: error("无法为订阅创建安全的文件路径")
         val stagedFile = ProfileStore.profileStagedFile(context, id) ?: error("无法为订阅创建安全的文件路径")
         val request = Request.Builder()
@@ -278,7 +343,7 @@ object ConfigManager {
             .header("User-Agent", SUBSCRIPTION_USER_AGENT)
             .build()
 
-        val (resolvedYaml, userInfo) = httpClient.newCall(request).execute().use { response ->
+        val (resolvedYaml, userInfo) = executeSubscriptionRequest(context, request) { response ->
             if (!response.isSuccessful) {
                 error("HTTP 错误: ${response.code} ${response.message}")
             }
@@ -293,7 +358,7 @@ object ConfigManager {
 
         val item = try {
             writeTextAtomic(stagedFile, resolvedYaml)
-            val problem = validateConfigStructure(resolvedYaml)
+            val problem = validateConfigStructure(resolvedYaml, allowPrivate)
             if (problem != null) {
                 error("更新已取消：$problem；正在运行的旧配置未受影响")
             }
@@ -394,8 +459,9 @@ object ConfigManager {
     internal fun sanitizeUserConfig(
         raw: String,
         overrides: ConfigOverrides = ConfigOverrides(),
-        blockThirdPartyDns: Boolean = false
-    ): String = ConfigValidation.sanitizeUserConfig(raw, overrides, blockThirdPartyDns)
+        blockThirdPartyDns: Boolean = false,
+        allowPrivateHosts: Boolean = false
+    ): String = ConfigValidation.sanitizeUserConfig(raw, overrides, blockThirdPartyDns, allowPrivateHosts)
 
     data class RuntimeHeaderOptions(
         val tunnelMode: String,
@@ -407,11 +473,12 @@ object ConfigManager {
         val fakeIpEnabled: Boolean,
         val mixedPort: Int = 7890,
         val externalController: String? = null,
-        val apiSecret: String? = null
+        val apiSecret: String? = null,
+        val nameserverPolicy: Map<String, List<String>> = emptyMap()
     )
 
     internal fun buildLanAuthBlock(allowLan: Boolean, lanPassword: String): String {
-        val cleanPassword = ConfigSanitizer.stripControlAndLineBreaks(lanPassword)
+        val cleanPassword = ConfigSanitizer.stripControlAndLineBreaks(lanPassword).trim()
         return if (!allowLan || cleanPassword.isBlank()) {
             ""
         } else {
@@ -444,59 +511,27 @@ object ConfigManager {
             else -> "info"
         }
         val safeMixedPort = options.mixedPort.coerceIn(MIN_MIXED_PORT, MAX_LISTEN_PORT)
-        val lanAuthYaml = buildLanAuthBlock(options.allowLan, options.lanPassword)
+        val cleanLanPassword = ConfigSanitizer.stripControlAndLineBreaks(options.lanPassword).trim()
+        val effectiveAllowLan = if (options.allowLan && cleanLanPassword.isBlank()) {
+            Log.w(TAG, "allow-lan requested with empty password; forcing allow-lan: false (Fail-Closed)")
+            LogRepository.addLog("warning", "局域网代理密码为空，已强制降级为 allow-lan: false 以防止无鉴权暴露")
+            false
+        } else {
+            options.allowLan
+        }
+        val lanAuthYaml = buildLanAuthBlock(effectiveAllowLan, options.lanPassword)
         val controllerYaml = buildControllerBlock(options.externalController, options.apiSecret)
-        val safeNameserversYaml = ConfigSanitizer.sanitizeDnsYamlBlock(
-            nameserversYaml,
-            ConfigSanitizer.DEFAULT_NAMESERVERS
+        val dnsBlocks = buildDnsHeaderBlocks(nameserversYaml, fallbackYaml, options.nameserverPolicy)
+        return renderRuntimeHeaderYaml(
+            options = options,
+            safeMode = safeMode,
+            safeLogLevel = safeLogLevel,
+            safeMixedPort = safeMixedPort,
+            effectiveAllowLan = effectiveAllowLan,
+            lanAuthYaml = lanAuthYaml,
+            controllerYaml = controllerYaml,
+            dns = dnsBlocks
         )
-        val safeFallbackYaml = ConfigSanitizer.sanitizeDnsYamlBlock(
-            fallbackYaml,
-            ConfigSanitizer.DEFAULT_FALLBACK_SERVERS
-        )
-        return """
-            # Mihomo Android Injected Runtime Config
-            mode: $safeMode
-            log-level: $safeLogLevel
-            ipv6: ${options.ipv6Enabled}
-            mixed-port: $safeMixedPort
-            allow-lan: ${options.allowLan}
-$lanAuthYaml$controllerYaml
-            geodata-mode: false
-            geo-auto-update: false
-            geox-url:
-              geoip: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb"
-              geosite: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat"
-              mmdb: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb"
-            dns:
-              enable: true
-              listen: 127.0.0.1:1053
-              ipv6: ${options.dnsIpv6Enabled}
-              enhanced-mode: ${if (options.fakeIpEnabled) "fake-ip" else "redir-host"}
-              fake-ip-range: 198.18.0.1/16
-              default-nameserver:
-                - 223.5.5.5
-                - 119.29.29.29
-              nameserver:
-$safeNameserversYaml
-              fallback:
-$safeFallbackYaml
-              fake-ip-filter:
-                - "*.lan"
-                - "*.local"
-                - "localhost.ptlogin2.qq.com"
-                - "*.connectivitycheck.android.com"
-                - "*.connectivitycheck.gstatic.com"
-                - "connectivitycheck.gstatic.com"
-                - "connectivitycheck.android.com"
-                - "clients3.google.com"
-                - "+.msftconnecttest.com"
-                - "+.msftncsi.com"
-                - "+.qualcomm.com"
-                - "+.miui.com"
-                - "+.xiaomi.com"
-
-        """.trimIndent()
     }
 
     internal fun buildControllerBlock(listenAt: String?, secret: String?): String {
@@ -542,6 +577,8 @@ $safeFallbackYaml
             )
         }
 
+        val (userBody, userNameserverPolicy) = buildUserConfigBody(context, settings, sourceFile, activeProfile)
+
         val header = buildRuntimeHeader(
             RuntimeHeaderOptions(
                 tunnelMode = settings.tunnelMode,
@@ -553,14 +590,14 @@ $safeFallbackYaml
                 fakeIpEnabled = settings.fakeIpEnabled,
                 mixedPort = settings.mixedPort,
                 externalController = if (ApiController.isReady) "127.0.0.1:${ApiController.port}" else null,
-                apiSecret = ApiController.secret.ifBlank { null }
+                apiSecret = ApiController.secret.ifBlank { null },
+                nameserverPolicy = userNameserverPolicy
             ),
             nameserversYaml,
             fallbackYaml
         )
 
-        val userBody = buildUserConfigBody(context, settings, sourceFile, activeProfile)
-        val finalContent = "$header\n$userBody"
+        val finalContent = if (userBody.isBlank()) header else "$header\n$userBody"
         val targetFile = getConfigFile(context)
         writeTextAtomic(targetFile, finalContent)
         syncConfigToClashHome(context, finalContent)
@@ -568,16 +605,144 @@ $safeFallbackYaml
     }
 }
 
+private data class DnsHeaderBlocks(
+    val defaultNameserversYaml: String,
+    val proxyServerNameserversYaml: String,
+    val nameserversYaml: String,
+    val fallbackYaml: String,
+    val nameserverPolicyYaml: String
+)
+
+private fun buildDnsHeaderBlocks(
+    nameserversYaml: String,
+    fallbackYaml: String,
+    nameserverPolicy: Map<String, List<String>>
+): DnsHeaderBlocks {
+    val rawNameservers = ConfigSanitizer.extractDnsServersFromYamlBlock(
+        nameserversYaml,
+        ConfigSanitizer.DEFAULT_NAMESERVERS
+    )
+    val (effectiveNameservers, demotedPrimaryIps) = ConfigSanitizer.partitionMixedDnsServers(rawNameservers)
+    val rawFallbacks = ConfigSanitizer.extractDnsServersFromYamlBlock(
+        fallbackYaml,
+        ConfigSanitizer.DEFAULT_FALLBACK_SERVERS
+    )
+    val (effectiveFallbacks, demotedFallbackIps) = ConfigSanitizer.partitionMixedDnsServers(rawFallbacks)
+    val bootstrapIps = (ConfigSanitizer.DEFAULT_BOOTSTRAP_NAMESERVERS + demotedPrimaryIps + demotedFallbackIps)
+        .distinct()
+    val proxyServerNameservers = effectiveNameservers
+        .filter(ConfigSanitizer::isEncryptedDnsServer)
+        .ifEmpty { ConfigSanitizer.DEFAULT_NAMESERVERS }
+    return DnsHeaderBlocks(
+        defaultNameserversYaml = ConfigSanitizer.formatDnsServersYaml(
+            bootstrapIps,
+            ConfigSanitizer.DEFAULT_BOOTSTRAP_NAMESERVERS
+        ),
+        proxyServerNameserversYaml = ConfigSanitizer.formatDnsServersYaml(
+            proxyServerNameservers,
+            ConfigSanitizer.DEFAULT_NAMESERVERS
+        ),
+        nameserversYaml = ConfigSanitizer.formatDnsServersYaml(
+            effectiveNameservers,
+            ConfigSanitizer.DEFAULT_NAMESERVERS
+        ),
+        fallbackYaml = ConfigSanitizer.formatDnsServersYaml(
+            effectiveFallbacks,
+            ConfigSanitizer.DEFAULT_FALLBACK_SERVERS
+        ),
+        nameserverPolicyYaml = ConfigSanitizer.formatNameserverPolicyYaml(nameserverPolicy)
+    )
+}
+
+@Suppress("LongParameterList")
+private fun renderRuntimeHeaderYaml(
+    options: ConfigManager.RuntimeHeaderOptions,
+    safeMode: String,
+    safeLogLevel: String,
+    safeMixedPort: Int,
+    effectiveAllowLan: Boolean,
+    lanAuthYaml: String,
+    controllerYaml: String,
+    dns: DnsHeaderBlocks
+): String = """
+            # Mihomo Android Injected Runtime Config
+            mode: $safeMode
+            log-level: $safeLogLevel
+            ipv6: ${options.ipv6Enabled}
+            mixed-port: $safeMixedPort
+            allow-lan: $effectiveAllowLan
+$lanAuthYaml$controllerYaml
+            geodata-mode: false
+            geodata-loader: memconservative
+            geo-auto-update: false
+            geox-url:
+              geoip: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat"
+              geosite: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geosite.dat"
+              mmdb: "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.metadb"
+            profile:
+              store-selected: true
+              store-fake-ip: true
+            dns:
+              enable: true
+              listen: 127.0.0.1:1053
+              ipv6: ${options.dnsIpv6Enabled}
+              cache-algorithm: arc
+              respect-rules: true
+              enhanced-mode: ${if (options.fakeIpEnabled) "fake-ip" else "redir-host"}
+              fake-ip-range: 198.18.0.1/16
+              default-nameserver:
+${dns.defaultNameserversYaml}
+              proxy-server-nameserver:
+${dns.proxyServerNameserversYaml}
+              nameserver:
+${dns.nameserversYaml}
+              fallback:
+${dns.fallbackYaml}
+              fallback-filter:
+                geoip: true
+                geoip-code: CN
+                ipcidr:
+                  - 240.0.0.0/4
+${dns.nameserverPolicyYaml}              fake-ip-filter:
+                - "*.lan"
+                - "*.local"
+                - "*.localdomain"
+                - "*.home.arpa"
+                - "localhost"
+                - "localhost.ptlogin2.qq.com"
+                - "time.*.com"
+                - "time.*.gov"
+                - "time.*.edu.cn"
+                - "time.*.apple.com"
+                - "ntp.*.com"
+                - "+.pool.ntp.org"
+                - "+.stun.*.*"
+                - "+.stun.*.*.*"
+                - "*.connectivitycheck.android.com"
+                - "*.connectivitycheck.gstatic.com"
+                - "connectivitycheck.gstatic.com"
+                - "connectivitycheck.android.com"
+                - "clients3.google.com"
+                - "+.msftconnecttest.com"
+                - "+.msftncsi.com"
+                - "+.qualcomm.com"
+                - "+.miui.com"
+                - "+.xiaomi.com"
+
+""".trimIndent()
+
 private suspend fun executeProfileScriptsSafely(
     context: Context,
     rawYaml: String,
-    targetIds: List<String>
+    targetIds: List<String>,
+    profileName: String
 ): String {
     return try {
         val scriptResult = ConfigScriptEngine.executeScripts(
             context = context,
             rawYaml = rawYaml,
-            targetScriptIds = targetIds
+            targetScriptIds = targetIds,
+            profileName = profileName
         )
         if (scriptResult.hasFailures) {
             Log.w(
@@ -613,7 +778,7 @@ private suspend fun buildUserConfigBody(
     settings: SettingsManager,
     sourceFile: File?,
     activeProfile: ProfileItem?
-): String {
+): Pair<String, Map<String, List<String>>> {
     if (sourceFile == null || !sourceFile.exists()) {
         Log.i(TAG, "Prepared default fallback config")
         return """
@@ -625,7 +790,7 @@ private suspend fun buildUserConfigBody(
                   - DIRECT
             rules:
               - MATCH,DIRECT
-        """.trimIndent()
+        """.trimIndent() to emptyMap()
     }
 
     val maxLocalBytes = 20L * 1024 * 1024
@@ -639,15 +804,16 @@ private suspend fun buildUserConfigBody(
         emptyList()
     }
     val rawContent = if (targetIds.isNotEmpty()) {
+        val profileName = activeProfile?.name ?: sourceFile.name
         Log.i(
             TAG,
-            "Applying config rewrite scripts for profile: ${activeProfile?.name ?: sourceFile.name} " +
-                "(${targetIds.size} scripts)..."
+            "Applying config rewrite scripts for profile: $profileName (${targetIds.size} scripts)..."
         )
-        executeProfileScriptsSafely(context, originalContent, targetIds)
+        executeProfileScriptsSafely(context, originalContent, targetIds, profileName)
     } else {
         originalContent
     }
+    val nameserverPolicy = ConfigValidation.extractSafeNameserverPolicy(rawContent)
     val sanitized = ConfigManager.sanitizeUserConfig(
         rawContent,
         overrides = ConfigOverrides(
@@ -655,10 +821,11 @@ private suspend fun buildUserConfigBody(
             hostsEntries = activeProfile?.hostsEntries ?: emptyList(),
             dnsServersOverride = activeProfile?.dnsServersOverride ?: emptyList()
         ),
-        blockThirdPartyDns = settings.blockThirdPartyDns
+        blockThirdPartyDns = settings.blockThirdPartyDns,
+        allowPrivateHosts = settings.allowPrivateSubscriptionHosts
     )
     Log.i(TAG, "Prepared synthesized config with user profile: ${sourceFile.name}")
-    return sanitized
+    return sanitized to nameserverPolicy
 }
 
 private fun syncConfigToClashHome(context: Context, finalContent: String) {

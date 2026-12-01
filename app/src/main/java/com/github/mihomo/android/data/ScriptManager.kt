@@ -33,16 +33,6 @@ data class ScriptItem(
     val contentHash: String = ""
 )
 
-@Serializable
-data class RewriteRule(
-    val id: String,
-    val name: String = "",
-    val pattern: String = "",
-    val target: String = "",
-    val type: String = "302", // 302, 307, reject, header
-    val enabled: Boolean = true
-)
-
 @Suppress("unused")
 object ScriptManager {
     private const val TAG = "ScriptManager"
@@ -513,54 +503,6 @@ object ScriptManager {
                 current.removeAll { it.id == id }
                 saveScripts(context, current)
             }
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Rewrite Rules
-    // -------------------------------------------------------------------------
-    fun getRewrites(context: Context): List<RewriteRule> = synchronized(ioLock) {
-        val raw = getScriptsPrefs(context).getString("rewrite_rules", "[]") ?: "[]"
-        runCatching { json.decodeFromString<List<RewriteRule>>(raw) }.getOrDefault(emptyList())
-    }
-
-    private fun saveRewrites(context: Context, list: List<RewriteRule>) {
-        synchronized(ioLock) {
-            val raw = json.encodeToString(list)
-            getScriptsPrefs(context).edit { putString("rewrite_rules", raw) }
-        }
-        ProfileParser.clearCache()
-    }
-
-    fun saveRewrite(context: Context, rule: RewriteRule) {
-        synchronized(ioLock) {
-            val current = getRewrites(context).toMutableList()
-            val idx = current.indexOfFirst { it.id == rule.id }
-            if (idx >= 0) {
-                current[idx] = rule
-            } else {
-                current.add(0, rule)
-            }
-            saveRewrites(context, current)
-        }
-    }
-
-    fun toggleRewrite(context: Context, id: String, enabled: Boolean) {
-        synchronized(ioLock) {
-            val current = getRewrites(context).toMutableList()
-            val idx = current.indexOfFirst { it.id == id }
-            if (idx >= 0) {
-                current[idx] = current[idx].copy(enabled = enabled)
-                saveRewrites(context, current)
-            }
-        }
-    }
-
-    fun deleteRewrite(context: Context, id: String) {
-        synchronized(ioLock) {
-            val current = getRewrites(context).toMutableList()
-            current.removeAll { it.id == id }
-            saveRewrites(context, current)
         }
     }
 }

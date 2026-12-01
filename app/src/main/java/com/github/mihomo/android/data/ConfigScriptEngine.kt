@@ -24,6 +24,7 @@ data class ScriptExecutionResult(
     val yaml: String,
     val applied: Int,
     val failed: List<String>,
+    val strippedProtectedKeys: List<String> = emptyList(),
 ) {
     val hasFailures: Boolean get() = failed.isNotEmpty()
     val total: Int get() = applied + failed.size
@@ -70,7 +71,8 @@ object ConfigScriptEngine {
         val beforeGroups: Int = 0,
         val afterGroups: Int = 0,
         val beforeRules: Int = 0,
-        val afterRules: Int = 0
+        val afterRules: Int = 0,
+        val strippedProtectedKeys: List<String> = emptyList()
     )
 
     @JvmOverloads
@@ -91,7 +93,8 @@ object ConfigScriptEngine {
     suspend fun previewScript(
         rawYaml: String,
         code: String,
-        scriptName: String = "preview.js"
+        scriptName: String = "preview.js",
+        profileName: String = ""
     ): ScriptPreviewResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
         val effectiveInputYaml = rawYaml.takeIf { it.isNotBlank() } ?: ConfigScriptSupport.SAMPLE_PREVIEW_YAML
@@ -116,6 +119,7 @@ object ConfigScriptEngine {
                 ScriptKind.JS -> previewJsScript(
                     code = code,
                     scriptName = scriptName,
+                    profileName = profileName,
                     effectiveInputYaml = effectiveInputYaml,
                     baseMap = baseMap,
                     yamlParser = yamlParser,
@@ -153,6 +157,7 @@ object ConfigScriptEngine {
     private suspend fun previewJsScript(
         code: String,
         scriptName: String,
+        profileName: String,
         effectiveInputYaml: String,
         baseMap: Map<*, *>?,
         yamlParser: Yaml,
@@ -167,7 +172,7 @@ object ConfigScriptEngine {
         }
         val jsonStr = ConfigScriptSupport.scriptJson.encodeToString(anyToJsonElement(baseMap))
         val resultJson: String? = try {
-            ConfigScriptSupport.executeWithQuickJS(code, jsonStr, scriptName, scriptTimeoutMs, logs)
+            ConfigScriptSupport.executeWithQuickJS(code, jsonStr, scriptName, scriptTimeoutMs, logs, profileName)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -188,6 +193,14 @@ object ConfigScriptEngine {
         } else {
             ConfigScriptSupport.mergeYamlMaps(baseMap, emptyMap<Any?, Any?>())
         }
+        val strippedProtected = if (modifiedMap != null) {
+            ConfigScriptSupport.detectModifiedProtectedKeys(baseMap, finalMap)
+        } else {
+            emptyList()
+        }
+        if (strippedProtected.isNotEmpty()) {
+            logs.add("[WARN] 以下受保护配置项将在运行配置合成时被忽略: ${strippedProtected.joinToString(", ")}")
+        }
         val normalized = normalizeYamlData(finalMap) as? Map<*, *>
         val (afterP, afterG, afterR) = ConfigScriptSupport.countMapStats(normalized)
         val outYaml = yamlParser.dump(normalized ?: finalMap)
@@ -204,7 +217,8 @@ object ConfigScriptEngine {
             beforeGroups = beforeStats.second,
             afterGroups = afterG,
             beforeRules = beforeStats.third,
-            afterRules = afterR
+            afterRules = afterR,
+            strippedProtectedKeys = strippedProtected
         )
     }
 
@@ -223,6 +237,13 @@ object ConfigScriptEngine {
             logs.add("[ERROR] $msg")
             return buildFailedPreview("Error", elapsedSince(startMs), effectiveInputYaml, logs, msg, beforeStats)
         }
+        val strippedProtected = snippetMap.keys
+            .mapNotNull { it?.toString() }
+            .filter { ConfigValidation.isProtectedTopLevelKey(it) }
+            .distinct()
+        if (strippedProtected.isNotEmpty()) {
+            logs.add("[WARN] 以下受保护配置项将在运行配置合成时被忽略: ${strippedProtected.joinToString(", ")}")
+        }
         val mergedMap = ConfigScriptSupport.mergeYamlMaps(baseMap, snippetMap)
         val normalized = normalizeYamlData(mergedMap) as? Map<*, *>
         val (afterP, afterG, afterR) = ConfigScriptSupport.countMapStats(normalized)
@@ -240,7 +261,8 @@ object ConfigScriptEngine {
             beforeGroups = beforeStats.second,
             afterGroups = afterG,
             beforeRules = beforeStats.third,
-            afterRules = afterR
+            afterRules = afterR,
+            strippedProtectedKeys = strippedProtected
         )
     }
 
@@ -273,15 +295,20 @@ object ConfigScriptEngine {
         context: Context,
         rawYaml: String,
         targetScriptIds: List<String>? = null,
-        logToRepo: Boolean = true
+        logToRepo: Boolean = true,
+        profileName: String = ""
     ): ScriptExecutionResult = withContext(Dispatchers.IO) {
         if (targetScriptIds.isNullOrEmpty()) return@withContext ScriptExecutionResult(rawYaml, 0, emptyList())
-        val scripts = ScriptManager.getScripts(context).filter { targetScriptIds.contains(it.id) && it.enabled }
+        val enabledById = ScriptManager.getScripts(context)
+            .filter { it.enabled }
+            .associateBy { it.id }
+        val scripts = targetScriptIds.distinct().mapNotNull { enabledById[it] }
         if (scripts.isEmpty()) return@withContext ScriptExecutionResult(rawYaml, 0, emptyList())
 
         var currentYaml = rawYaml
         var applied = 0
         val failed = mutableListOf<String>()
+        val strippedKeys = LinkedHashSet<String>()
         val yamlParser = YamlSupport.create()
 
         for (script in scripts) {
@@ -296,10 +323,11 @@ object ConfigScriptEngine {
             }
             if (code.isBlank()) continue
 
-            val stepOutcome = executeSingleScriptStep(script, code, currentYaml, yamlParser, logToRepo)
+            val stepOutcome = executeSingleScriptStep(script, code, currentYaml, yamlParser, logToRepo, profileName)
             when (stepOutcome) {
                 is SingleScriptOutcome.Applied -> {
                     currentYaml = stepOutcome.newYaml
+                    strippedKeys.addAll(stepOutcome.strippedProtectedKeys)
                     applied++
                 }
                 is SingleScriptOutcome.NoOp -> Unit
@@ -312,17 +340,26 @@ object ConfigScriptEngine {
                 "warning",
                 "配置脚本未全部成功：${failed.size}/${scripts.size} 个脚本失败（${failed.joinToString("、")}），本次将使用未改写的原始配置"
             )
+        } else if (strippedKeys.isNotEmpty() && logToRepo) {
+            LogRepository.addLog(
+                "info",
+                "脚本修改的受保护键将被运行时安全配置覆盖: ${strippedKeys.joinToString(", ")}"
+            )
         }
 
         ScriptExecutionResult(
             yaml = if (failed.isEmpty()) currentYaml else rawYaml,
             applied = applied,
-            failed = failed
+            failed = failed,
+            strippedProtectedKeys = strippedKeys.toList()
         )
     }
 
     private sealed class SingleScriptOutcome {
-        data class Applied(val newYaml: String) : SingleScriptOutcome()
+        data class Applied(
+            val newYaml: String,
+            val strippedProtectedKeys: List<String> = emptyList()
+        ) : SingleScriptOutcome()
         data object NoOp : SingleScriptOutcome()
         data object Failed : SingleScriptOutcome()
     }
@@ -332,11 +369,12 @@ object ConfigScriptEngine {
         code: String,
         currentYaml: String,
         yamlParser: Yaml,
-        logToRepo: Boolean
+        logToRepo: Boolean,
+        profileName: String
     ): SingleScriptOutcome {
         return try {
             when (routeScriptKind(code, yamlParser)) {
-                ScriptKind.JS -> applyJsScriptStep(script, code, currentYaml, yamlParser, logToRepo)
+                ScriptKind.JS -> applyJsScriptStep(script, code, currentYaml, yamlParser, logToRepo, profileName)
                 ScriptKind.YAML -> applyYamlSnippetStep(script, code, currentYaml, yamlParser, logToRepo)
                 null -> {
                     Log.w(TAG, "Script ${script.name} content is not JS or YAML; ignored")
@@ -368,14 +406,15 @@ object ConfigScriptEngine {
         code: String,
         currentYaml: String,
         yamlParser: Yaml,
-        logToRepo: Boolean
+        logToRepo: Boolean,
+        profileName: String
     ): SingleScriptOutcome {
         val configMap: Any = loadYamlOrNull(yamlParser, currentYaml)
             ?: return SingleScriptOutcome.NoOp
         val jsonStr = ConfigScriptSupport.scriptJson.encodeToString(anyToJsonElement(configMap))
         val scriptLogs = mutableListOf<String>()
         val resultJson: String? = try {
-            ConfigScriptSupport.executeWithQuickJS(code, jsonStr, script.name, scriptTimeoutMs, scriptLogs)
+            ConfigScriptSupport.executeWithQuickJS(code, jsonStr, script.name, scriptTimeoutMs, scriptLogs, profileName)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
@@ -391,6 +430,7 @@ object ConfigScriptEngine {
             return SingleScriptOutcome.NoOp
         }
         val finalMap = ConfigScriptSupport.mergeJsResultPreservingCoreLists(configMap, modifiedMap)
+        val strippedProtected = ConfigScriptSupport.detectModifiedProtectedKeys(configMap as? Map<*, *>, finalMap)
         val normalized = normalizeYamlData(finalMap)
         val dumped = yamlParser.dump(normalized)
         if (dumped.isBlank()) return SingleScriptOutcome.NoOp
@@ -398,7 +438,7 @@ object ConfigScriptEngine {
             LogRepository.addLog("info", "JS 脚本 [${script.name}] 成功复写配置")
         }
         Log.i(TAG, "Successfully applied script: ${script.name}")
-        return SingleScriptOutcome.Applied(dumped)
+        return SingleScriptOutcome.Applied(dumped, strippedProtected)
     }
 
     private fun applyYamlSnippetStep(
@@ -418,6 +458,10 @@ object ConfigScriptEngine {
         }
         val baseMap = runCatching { yamlParser.load<Any>(currentYaml) as? Map<*, *> }.getOrNull()
             ?: return SingleScriptOutcome.NoOp
+        val strippedProtected = snippetMap.keys
+            .mapNotNull { it?.toString() }
+            .filter { ConfigValidation.isProtectedTopLevelKey(it) }
+            .distinct()
         val mergedMap = ConfigScriptSupport.mergeYamlMaps(baseMap, snippetMap)
         val normalized = normalizeYamlData(mergedMap)
         val dumped = yamlParser.dump(normalized)
@@ -425,6 +469,6 @@ object ConfigScriptEngine {
         if (logToRepo) {
             LogRepository.addLog("info", "已安全合并脚本 [${script.name}] YAML 片段")
         }
-        return SingleScriptOutcome.Applied(dumped)
+        return SingleScriptOutcome.Applied(dumped, strippedProtected)
     }
 }

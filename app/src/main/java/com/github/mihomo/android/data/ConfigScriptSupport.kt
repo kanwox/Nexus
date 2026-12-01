@@ -255,6 +255,38 @@ internal object ConfigScriptSupport {
         }
     }
 
+    private val EXPORT_DEFAULT_REGEX = Regex("""(?m)^([ \t]*)export\s+default\s+""")
+    private val EXPORT_NAMED_REGEX = Regex("""(?m)^([ \t]*)export\s+(?=(?:async\s+)?function\b|const\b|let\b|var\b)""")
+    private val DEEP_MERGE_MAP_KEYS = setOf("rule-providers", "proxy-providers", "hosts")
+    private val PROXY_LIST_KEYS = listOf("proxies", "Proxy", "Proxies")
+    private val PROXY_GROUP_LIST_KEYS = listOf("proxy-groups", "Proxy Group")
+
+    /**
+     * Rewrites common ESM `export default ...` and `export function ...` statements into
+     * CommonJS `module.exports = ...` so Clash Verge Rev / Mihomo Party scripts run cleanly
+     * inside QuickJS's classic script evaluator.
+     */
+    internal fun preprocessJsModuleSyntax(code: String): String {
+        val withDefault = EXPORT_DEFAULT_REGEX.replace(code, "$1module.exports = ")
+        return EXPORT_NAMED_REGEX.replace(withDefault, "$1")
+    }
+
+    internal fun detectModifiedProtectedKeys(
+        baseMap: Map<*, *>?,
+        resultMap: Map<*, *>
+    ): List<String> {
+        val intercepted = LinkedHashSet<String>()
+        for ((key, value) in resultMap) {
+            val kStr = key?.toString() ?: continue
+            if (!ConfigValidation.isProtectedTopLevelKey(kStr)) continue
+            val hadSameValue = baseMap != null && baseMap.containsKey(kStr) && baseMap[kStr] == value
+            if (!hadSameValue) {
+                intercepted += kStr
+            }
+        }
+        return intercepted.toList()
+    }
+
     internal fun mergeYamlMaps(baseMap: Map<*, *>?, snippetMap: Map<*, *>): LinkedHashMap<String, Any?> {
         val merged = LinkedHashMap<String, Any?>()
         if (baseMap != null) {
@@ -262,41 +294,117 @@ internal object ConfigScriptSupport {
                 if (k != null) merged[k.toString()] = v
             }
         }
+        var prependRules: List<Any?>? = null
+        var appendRules: List<Any?>? = null
         for ((k, v) in snippetMap) {
             val kStr = k?.toString() ?: continue
-            val baseVal = merged[kStr]
-            if (baseVal is List<*> && v is List<*>) {
-                merged[kStr] = (baseVal + v).distinct()
-            } else {
-                merged[kStr] = v
+            when (kStr) {
+                "prepend-rules" -> if (v is List<*>) prependRules = v
+                "append-rules" -> if (v is List<*>) appendRules = v
+                else -> mergeSingleYamlEntry(merged, kStr, v)
             }
         }
+        applyRuleListDirectives(merged, prependRules, appendRules)
         return merged
     }
 
+    private fun mergeSingleYamlEntry(merged: LinkedHashMap<String, Any?>, key: String, value: Any?) {
+        val baseVal = merged[key]
+        when {
+            baseVal is Map<*, *> && value is Map<*, *> && key.lowercase(java.util.Locale.ROOT) in DEEP_MERGE_MAP_KEYS ->
+                merged[key] = deepMergeMaps(baseVal, value)
+            baseVal is List<*> && value is List<*> ->
+                merged[key] = (baseVal + value).distinct()
+            else ->
+                merged[key] = value
+        }
+    }
+
+    private fun deepMergeMaps(base: Map<*, *>, overlay: Map<*, *>): LinkedHashMap<String, Any?> {
+        val out = LinkedHashMap<String, Any?>()
+        for ((k, v) in base) {
+            if (k != null) out[k.toString()] = v
+        }
+        for ((k, v) in overlay) {
+            val kStr = k?.toString() ?: continue
+            val existing = out[kStr]
+            out[kStr] = if (existing is Map<*, *> && v is Map<*, *>) {
+                deepMergeMaps(existing, v)
+            } else {
+                v
+            }
+        }
+        return out
+    }
+
+    private fun applyRuleListDirectives(
+        merged: LinkedHashMap<String, Any?>,
+        prependRules: List<Any?>?,
+        appendRules: List<Any?>?
+    ) {
+        if (prependRules.isNullOrEmpty() && appendRules.isNullOrEmpty()) return
+        val existingRules = (merged["rules"] as? List<*>).orEmpty().toMutableList()
+        if (!prependRules.isNullOrEmpty()) {
+            val combined = ArrayList<Any?>(prependRules.size + existingRules.size)
+            combined.addAll(prependRules)
+            combined.addAll(existingRules)
+            existingRules.clear()
+            existingRules.addAll(combined.distinct())
+        }
+        if (!appendRules.isNullOrEmpty()) {
+            val matchIdx = existingRules.indexOfFirst { entry ->
+                val text = entry?.toString()?.trim().orEmpty()
+                text.startsWith("MATCH,", ignoreCase = true) || text.startsWith("FINAL,", ignoreCase = true)
+            }
+            val insertAt = if (matchIdx >= 0) matchIdx else existingRules.size
+            val toInsert = appendRules.filterNot { it in existingRules }
+            existingRules.addAll(insertAt, toInsert)
+        }
+        merged["rules"] = existingRules
+    }
+
+    /**
+     * Builds the final map directly from [modifiedMap] so top-level `delete config[key]`
+     * operations take effect, while protecting against accidental total node/group wipeout:
+     * - restores original `proxies` / `proxy-providers` ONLY when BOTH are missing/empty;
+     * - restores original `proxy-groups` when the script wiped all groups.
+     */
     internal fun mergeJsResultPreservingCoreLists(
         configMap: Any?,
         modifiedMap: Map<String, Any?>
     ): LinkedHashMap<String, Any?> {
-        val finalMap = LinkedHashMap<String, Any?>()
-        if (configMap is Map<*, *>) {
-            for ((k, v) in configMap) {
-                if (k != null) finalMap[k.toString()] = v
-            }
-        }
+        val finalMap = LinkedHashMap<String, Any?>(modifiedMap.size)
         for ((k, v) in modifiedMap) {
             finalMap[k] = v
         }
         if (configMap is Map<*, *>) {
-            preserveNonEmptyList(configMap, finalMap, listOf("proxies", "Proxy", "Proxies"), "proxies")
-            preserveNonEmptyList(
-                configMap,
-                finalMap,
-                listOf("proxy-groups", "proxy-providers", "Proxy Group"),
-                "proxy-groups"
-            )
+            preserveProxiesOrProviders(configMap, finalMap)
+            preserveNonEmptyList(configMap, finalMap, PROXY_GROUP_LIST_KEYS, "proxy-groups")
         }
         return finalMap
+    }
+
+    private fun preserveProxiesOrProviders(
+        source: Map<*, *>,
+        target: LinkedHashMap<String, Any?>
+    ) {
+        val hasCurrentProxies = PROXY_LIST_KEYS.any { key ->
+            (target[key] as? List<*>)?.isNotEmpty() == true
+        }
+        val currentProviders = target["proxy-providers"] as? Map<*, *>
+        val hasCurrentProviders = !currentProviders.isNullOrEmpty()
+        if (hasCurrentProxies || hasCurrentProviders) return
+
+        val origProxies = PROXY_LIST_KEYS.firstNotNullOfOrNull { source[it] as? List<*> }
+            ?.takeIf { it.isNotEmpty() }
+        val origProviders = (source["proxy-providers"] as? Map<*, *>)
+            ?.takeIf { it.isNotEmpty() }
+        if (origProxies != null) {
+            target["proxies"] = origProxies
+        }
+        if (origProviders != null) {
+            target["proxy-providers"] = origProviders
+        }
     }
 
     private fun preserveNonEmptyList(
@@ -318,7 +426,8 @@ internal object ConfigScriptSupport {
         jsonStr: String,
         scriptName: String,
         timeoutMs: Long,
-        logSink: MutableList<String>
+        logSink: MutableList<String>,
+        profileName: String = ""
     ): String? {
         val quickJs = QuickJs.create(Dispatchers.Default)
         return try {
@@ -331,9 +440,12 @@ internal object ConfigScriptSupport {
                 function("error") { args -> pushConsoleLog(logSink, "ERROR", args) }
             }
             quickJs.evaluate<Unit>("var module = { exports: {} }; var exports = module.exports;")
-            quickJs.evaluate<Any?>(code)
+            quickJs.evaluate<Any?>(preprocessJsModuleSyntax(code))
 
-            val runnerCode = buildJsRunnerCode(jsonToJsStringLiteral(jsonStr))
+            val runnerCode = buildJsRunnerCode(
+                escapedJson = jsonToJsStringLiteral(jsonStr),
+                escapedProfileName = jsonToJsStringLiteral(profileName)
+            )
             val res = quickJs.evaluate<String>(runnerCode)
             if (evaluateJsFlag(quickJs, "__promiseDropped === true ? '1' : '0'")) {
                 Log.w(TAG, "Script $scriptName returned a Promise; async main() is not supported")
@@ -369,7 +481,7 @@ internal object ConfigScriptSupport {
         }
     }
 
-    private fun buildJsRunnerCode(escapedJson: String): String = """
+    private fun buildJsRunnerCode(escapedJson: String, escapedProfileName: String): String = """
         var __promiseDropped = false;
         var __emptyOutput = false;
         (function() {
@@ -386,7 +498,7 @@ internal object ConfigScriptSupport {
                 __emptyOutput = true;
                 return '';
             }
-            var __res = __fn(__input);
+            var __res = __fn(__input, $escapedProfileName);
             if (typeof __res === 'undefined' || __res === null) {
                 __emptyOutput = true;
                 return '';
@@ -400,7 +512,10 @@ internal object ConfigScriptSupport {
                 __res = __input;
             }
             var outProxies = __res.proxies || __res.Proxies || __res.Proxy;
-            if (inProxies && inProxies.length > 0 && (!outProxies || !Array.isArray(outProxies) || outProxies.length === 0)) {
+            var hasOutProxies = Array.isArray(outProxies) && outProxies.length > 0;
+            var outProviders = __res['proxy-providers'];
+            var hasOutProviders = outProviders && typeof outProviders === 'object' && !Array.isArray(outProviders) && Object.keys(outProviders).length > 0;
+            if (inProxies && inProxies.length > 0 && !hasOutProxies && !hasOutProviders) {
                 __res.proxies = inProxies;
             }
             if (inGroups && inGroups.length > 0 && (!__res['proxy-groups'] || !Array.isArray(__res['proxy-groups']) || __res['proxy-groups'].length === 0)) {

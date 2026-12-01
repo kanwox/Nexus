@@ -319,7 +319,12 @@ internal object ProfileStore {
                 error("订阅配置已被删除，已取消本次更新")
             }
             if (file.length() > 0L && backupFile != null) {
-                runCatching { file.copyTo(backupFile, overwrite = true) }
+                try {
+                    ConfigManager.writeTextAtomic(backupFile, file.readText())
+                } catch (e: Throwable) {
+                    stagedFile.delete()
+                    throw java.io.IOException("无法原子备份现有订阅配置，已中止本次更新以保护原配置", e)
+                }
             }
             moveReplacingFile(stagedFile, file)
             val resolvedName = existing.name.ifBlank { fallbackName }

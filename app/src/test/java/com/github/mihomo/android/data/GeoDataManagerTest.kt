@@ -137,4 +137,54 @@ class GeoDataManagerTest {
         GeoDataManager.proxyClient(17891)
         assertEquals(setOf(17891), UpdateChecker.activeProxyClientPortsForTest())
     }
+
+    @Test
+    fun `GeoFile downloadUrl and checksumUrl are same-origin GitHub release with CDN fallback`() {
+        val geoIp = GeoFile.GeoIpMetadb
+        assertTrue(geoIp.downloadUrl.startsWith(GeoFile.GITHUB_RELEASE_BASE))
+        assertTrue(geoIp.checksumUrl.startsWith(GeoFile.GITHUB_RELEASE_BASE))
+        assertEquals(
+            listOf(geoIp.downloadUrl, geoIp.cdnDownloadUrl),
+            geoIp.candidateDownloadUrls
+        )
+        assertTrue(geoIp.cdnDownloadUrl.startsWith(GeoFile.CDN_FALLBACK_BASE))
+    }
+
+    @Test
+    fun `readGeoIpBuildEpochMillis parses MaxMind build_epoch from synthetic and bundled metadb`() {
+        // Build a synthetic MaxMind metadata map:
+        // Map(2 entries):
+        //   "database_type" -> "MetaDB"
+        //   "build_epoch"   -> uint64(1735689600) -> 0x67748580
+        val out = ByteArrayOutputStream()
+        out.write(ByteArray(32) { 0x01 })
+        out.write(GeoDataManager.MAXMIND_METADATA_MARKER)
+        out.write(0xE2) // type=7 (Map), size=2
+        // key 1: "database_type" (13 chars): type=2 (UTF8), size=13 -> (2<<5)|13 = 0x4D
+        out.write(0x4D)
+        out.write("database_type".toByteArray(Charsets.UTF_8))
+        // val 1: "MetaDB" (6 chars): (2<<5)|6 = 0x46
+        out.write(0x46)
+        out.write("MetaDB".toByteArray(Charsets.UTF_8))
+        // key 2: "build_epoch" (11 chars): (2<<5)|11 = 0x4B
+        out.write(0x4B)
+        out.write("build_epoch".toByteArray(Charsets.UTF_8))
+        // val 2: uint64 (extended type: 0 + byte (9-7=2)), size=4 bytes -> ctrl = 0x04, ext = 0x02
+        out.write(0x04)
+        out.write(0x02)
+        out.write(byteArrayOf(0x67, 0x74, 0x85.toByte(), 0x80.toByte()))
+
+        val synthetic = tempFolder.newFile("synthetic.metadb").apply { writeBytes(out.toByteArray()) }
+        assertEquals(1_735_689_600_000L, GeoDataManager.readGeoIpBuildEpochMillis(synthetic))
+
+        // Verify against the real bundled app/src/main/assets/geoip.metadb if present in project dir.
+        val bundled = listOf(
+            java.io.File("src/main/assets/geoip.metadb"),
+            java.io.File("app/src/main/assets/geoip.metadb")
+        ).firstOrNull { it.isFile }
+        if (bundled != null) {
+            val epochMs = GeoDataManager.readGeoIpBuildEpochMillis(bundled)
+            assertTrue("bundled geoip.metadb should expose a valid build_epoch (got $epochMs)", epochMs != null && epochMs > 1_600_000_000_000L)
+        }
+    }
 }

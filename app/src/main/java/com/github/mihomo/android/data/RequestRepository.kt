@@ -61,6 +61,10 @@ object RequestRepository {
     private const val BASE_WS_BACKOFF_MS = 1000L
     private const val MAX_WS_BACKOFF_MS = 30_000L
 
+    /** Backoff window for attempting WebSocket recovery while in degraded REST polling mode. */
+    private const val WS_RECOVERY_INITIAL_DELAY_MS = 30_000L
+    private const val WS_RECOVERY_MAX_DELAY_MS = 300_000L
+
     private val recordsLock = Any()
     private val transportLock = Any()
 
@@ -150,6 +154,7 @@ object RequestRepository {
 
     internal var reconnectDelayMsOverride: Long? = null
     internal var pollIntervalOverrideMs: Long? = null
+    internal var wsRecoveryDelayMsOverride: Long? = null
 
     /**
      * Starts connection tracking: WebSocket stream first, REST polling as the fallback.
@@ -217,22 +222,27 @@ object RequestRepository {
     private suspend fun runStreamSupervisor(
         scope: CoroutineScope,
         generation: Long,
-        sessionFailures: AtomicInteger
+        sessionFailures: AtomicInteger,
+        resumeExistingSocket: Boolean = false
     ) {
         var reconnectAttempt = 0
+        var waitExisting = resumeExistingSocket
         while (currentCoroutineContext().isActive && isGenerationActive(generation)) {
-            val opened = openWebSocket(generation, sessionFailures)
-            if (!opened) {
-                if (!isGenerationActive(generation)) return
-                val failures = sessionFailures.incrementAndGet()
-                if (failures >= MAX_WS_FAILURES || reconnectAttempt + 1 >= MAX_WS_RECONNECTS) {
-                    degradeToPolling(scope, "websocket unavailable ($failures failures)", generation)
-                    return
+            if (!waitExisting) {
+                val opened = openWebSocket(generation, sessionFailures)
+                if (!opened) {
+                    if (!isGenerationActive(generation)) return
+                    val failures = sessionFailures.incrementAndGet()
+                    if (failures >= MAX_WS_FAILURES || reconnectAttempt + 1 >= MAX_WS_RECONNECTS) {
+                        degradeToPolling(scope, "websocket unavailable ($failures failures)", generation)
+                        return
+                    }
+                    delay(reconnectDelayMsOverride ?: wsBackoffMs(reconnectAttempt))
+                    reconnectAttempt++
+                    continue
                 }
-                delay(reconnectDelayMsOverride ?: wsBackoffMs(reconnectAttempt))
-                reconnectAttempt++
-                continue
             }
+            waitExisting = false
             waitWhileSocketActive(generation)
             if (!currentCoroutineContext().isActive || !isGenerationActive(generation)) return
             val failures = sessionFailures.incrementAndGet()
@@ -404,16 +414,18 @@ object RequestRepository {
         }
     }
 
-    /** Starts the historical poll loop under [transportLock], fenced by [generation]. */
+    /** Starts the fallback poll loop under [transportLock], fenced by [generation]. */
     private fun startPollLoopLocked(scope: CoroutineScope, generation: Long) {
         if (!isGenerationActive(generation) || pollJob?.isActive == true) return
         pollJob = launchOnIo(scope) {
-            runPollLoop(generation)
+            runPollLoop(scope, generation)
         }
     }
 
-    private suspend fun runPollLoop(generation: Long) {
+    private suspend fun runPollLoop(scope: CoroutineScope, generation: Long) {
         var consecutiveFailures = 0
+        var recoveryAttempt = 0
+        var nextRecoveryAtMs = System.currentTimeMillis() + resolveWsRecoveryDelayMs(0)
         while (currentCoroutineContext().isActive && isGenerationActive(generation)) {
             val pollInterval = pollIntervalOverrideMs ?: resolvePollIntervalMs()
             delay(pollInterval)
@@ -426,7 +438,42 @@ object RequestRepository {
             }
             consecutiveFailures = 0
             applySnapshot(snapshot)
+
+            val nowMs = System.currentTimeMillis()
+            if (nowMs >= nextRecoveryAtMs) {
+                if (tryRecoverWebSocketFromPolling(scope, generation)) {
+                    return
+                }
+                recoveryAttempt++
+                nextRecoveryAtMs = System.currentTimeMillis() + resolveWsRecoveryDelayMs(recoveryAttempt)
+            }
         }
+    }
+
+    private fun tryRecoverWebSocketFromPolling(scope: CoroutineScope, generation: Long): Boolean {
+        val sessionFailures = AtomicInteger(0)
+        if (!openWebSocket(generation, sessionFailures)) return false
+        val promoted = synchronized(transportLock) {
+            if (!isGenerationActive(generation) || activeSocket == null) {
+                false
+            } else {
+                pollJob = null
+                streamJob = launchOnIo(scope) {
+                    runStreamSupervisor(scope, generation, sessionFailures, resumeExistingSocket = true)
+                }
+                true
+            }
+        }
+        if (promoted) {
+            LogRepository.addLog("info", "连接流已从轮询模式恢复为 WebSocket 实时流")
+        }
+        return promoted
+    }
+
+    internal fun resolveWsRecoveryDelayMs(attempt: Int): Long {
+        wsRecoveryDelayMsOverride?.let { return it }
+        val shift = attempt.coerceIn(0, 10)
+        return (WS_RECOVERY_INITIAL_DELAY_MS shl shift).coerceAtMost(WS_RECOVERY_MAX_DELAY_MS)
     }
 
     private fun resolvePollIntervalMs(): Long =
@@ -593,6 +640,7 @@ object RequestRepository {
         }
         reconnectDelayMsOverride = null
         pollIntervalOverrideMs = null
+        wsRecoveryDelayMsOverride = null
         uidResolver = null
         synchronized(uidCacheLock) { uidLabelCache.clear() }
     }
@@ -657,6 +705,15 @@ private fun queryPackageLabelForUid(context: Context?, uid: Int): Pair<String, S
     return label to pkg
 }
 
+internal fun formatHostPortForLookup(host: String, port: Int): String {
+    val clean = host.trim()
+    return if (clean.contains(':') && !clean.startsWith("[")) {
+        "[$clean]:$port"
+    } else {
+        "$clean:$port"
+    }
+}
+
 private fun resolveAppLabel(
     conn: MihomoApi.ApiConnection,
     uidResolver: ((Int, String, String) -> Int)?,
@@ -664,13 +721,28 @@ private fun resolveAppLabel(
     uidCacheLock: Any,
     uidLabelCache: LinkedHashMap<Int, Pair<String, String?>>
 ): Pair<String, String?> {
+    val kernelUid = conn.uid.takeIf { it > 0 }
+    if (kernelUid != null) {
+        val pair = resolveUidWithCache(kernelUid, appContext, uidCacheLock, uidLabelCache)
+        return if (pair.second == null && conn.process.isNotBlank()) {
+            conn.process to conn.processPath.takeIf { it.contains('.') }
+        } else {
+            pair
+        }
+    }
+    if (conn.process.isNotBlank()) {
+        val pkgHint = conn.processPath.takeIf { it.contains('.') }
+            ?: conn.process.takeIf { it.contains('.') }
+        val appLabel = resolvePackageLabelIfPresent(appContext, pkgHint) ?: conn.process
+        return appLabel to pkgHint
+    }
     val resolver = uidResolver ?: return "" to null
     val proto = resolveProtocol(conn.network)
     val uid = try {
         resolver(
             proto,
-            "${conn.sourceIp}:${conn.sourcePort}",
-            "${conn.destinationIp.ifBlank { conn.host }}:${conn.destinationPort}"
+            formatHostPortForLookup(conn.sourceIp, conn.sourcePort),
+            formatHostPortForLookup(conn.destinationIp.ifBlank { conn.host }, conn.destinationPort)
         )
     } catch (e: CancellationException) {
         throw e
@@ -678,6 +750,15 @@ private fun resolveAppLabel(
         0
     }
     if (uid <= 0) return "" to null
+    return resolveUidWithCache(uid, appContext, uidCacheLock, uidLabelCache)
+}
+
+private fun resolveUidWithCache(
+    uid: Int,
+    appContext: Context?,
+    uidCacheLock: Any,
+    uidLabelCache: LinkedHashMap<Int, Pair<String, String?>>
+): Pair<String, String?> {
     synchronized(uidCacheLock) {
         uidLabelCache[uid]?.let { return it }
     }
@@ -686,6 +767,16 @@ private fun resolveAppLabel(
         uidLabelCache[uid] = pair
     }
     return pair
+}
+
+private fun resolvePackageLabelIfPresent(context: Context?, packageName: String?): String? {
+    if (context == null || packageName.isNullOrBlank()) return null
+    return try {
+        val pm = context.packageManager
+        pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString()
+    } catch (_: Exception) {
+        null
+    }
 }
 
 private fun upsertRecordLocked(
@@ -792,8 +883,11 @@ private fun hasRecordChanged(
         existing.downloadBytes != conn.downloadBytes ||
         existing.isActive != active
 
-private fun MihomoApi.ApiConnection.outboundEqualsReject(): Boolean =
-    chains.firstOrNull()?.equals("REJECT", ignoreCase = true) == true
+private fun MihomoApi.ApiConnection.outboundEqualsReject(): Boolean {
+    val first = chains.firstOrNull() ?: return false
+    return first.equals("REJECT", ignoreCase = true) ||
+        first.equals("REJECT-DROP", ignoreCase = true)
+}
 
 private fun isActiveConnection(conn: MihomoApi.ApiConnection): Boolean =
     !conn.rule.equals("Reject", ignoreCase = true) && !conn.outboundEqualsReject()

@@ -197,6 +197,48 @@ class RequestRepositoryTransportTest {
         }
     }
 
+    @Test
+    fun `polling mode periodically recovers back to WebSocket once controller accepts WS again`() {
+        val scope = CoroutineScope(SupervisorJob())
+        val recoveredLatch = CountDownLatch(1)
+        val allowWs = java.util.concurrent.atomic.AtomicBoolean(false)
+        val pollCount = AtomicInteger(0)
+        try {
+            RequestRepository.isUiInForegroundProvider = { true }
+            RequestRepository.reconnectDelayMsOverride = 10L
+            RequestRepository.pollIntervalOverrideMs = 15L
+            RequestRepository.wsRecoveryDelayMsOverride = 25L
+            RequestRepository.webSocketFactory = { _ ->
+                if (allowWs.get()) {
+                    recoveredLatch.countDown()
+                    FakeWebSocket()
+                } else {
+                    null
+                }
+            }
+            RequestRepository.connectionsFetcher = {
+                if (pollCount.incrementAndGet() >= 2) {
+                    allowWs.set(true)
+                }
+                MihomoApi.ConnectionsSnapshot(emptyList(), 0L, 0L)
+            }
+
+            RequestRepository.startStreamingForTest(scope)
+            assertTrue("Expected polling to recover back to WebSocket", recoveredLatch.await(5, TimeUnit.SECONDS))
+            val deadline = System.currentTimeMillis() + 2_000L
+            while (
+                RequestRepository.transportModeFlow.value != RequestRepository.TRANSPORT_WEBSOCKET &&
+                System.currentTimeMillis() < deadline
+            ) {
+                Thread.sleep(10)
+            }
+            assertEquals(RequestRepository.TRANSPORT_WEBSOCKET, RequestRepository.transportModeFlow.value)
+        } finally {
+            RequestRepository.stopPolling()
+            scope.cancel()
+        }
+    }
+
     private fun enableStreamingStateForTest() {
         val stoppedField = RequestRepository::class.java.getDeclaredField("streamStopped")
         stoppedField.isAccessible = true

@@ -263,20 +263,125 @@ class ConfigScriptEngineTest {
 
     @Test
     fun `exponential alias DAG under alias cap is aborted by node budget`() {
-        val dagYaml = buildString {
-            append("a0: &a0 [\"leaf\"]\n")
-            for (level in 1..20) {
-                append("a").append(level).append(": &a").append(level)
-                    .append(" [*a").append(level - 1).append(", *a").append(level - 1).append("]\n")
+        var node: Any = listOf("leaf")
+        repeat(20) {
+            node = listOf(node, node)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            ConfigScriptEngine.anyToJsonElement(node)
+        }
+        assertThrows(IllegalStateException::class.java) {
+            ConfigScriptEngine.normalizeYamlData(node)
+        }
+    }
+
+    @Test
+    fun `ESM export default executes in QuickJS and receives profileName argument`() = runBlocking {
+        val esmCode = """
+            export default function main(config, profileName) {
+                config.rules = ['DOMAIN,' + profileName + '.example,DIRECT', 'MATCH,DIRECT'];
+                return config;
             }
+        """.trimIndent()
+        val result = ConfigScriptEngine.previewScript(
+            rawYaml = sampleYaml,
+            code = esmCode,
+            profileName = "WorkProfile"
+        )
+        assertTrue("ESM script failed: ${result.errorMessage}", result.success)
+        assertTrue(result.outputYaml.contains("DOMAIN,WorkProfile.example,DIRECT"))
+
+        val esmArrow = "export default (config, name) => { config.rules = ['DOMAIN,' + name + '.arrow,DIRECT']; return config; }"
+        val arrowResult = ConfigScriptEngine.previewScript(
+            rawYaml = sampleYaml,
+            code = esmArrow,
+            profileName = "MySub"
+        )
+        assertTrue("ESM arrow failed: ${arrowResult.errorMessage}", arrowResult.success)
+        assertTrue(arrowResult.outputYaml.contains("DOMAIN,MySub.arrow,DIRECT"))
+    }
+
+    @Test
+    fun `JS delete removes top-level keys and preserves proxy-providers as map without misplacing into proxy-groups`() =
+        runBlocking {
+            val providerYaml = """
+                hosts:
+                  old.local: 1.2.3.4
+                proxy-providers:
+                  sub-a:
+                    type: http
+                    url: https://example.com/sub.yaml
+                proxy-groups:
+                  - name: Proxy
+                    type: select
+                    use:
+                      - sub-a
+                rules:
+                  - MATCH,Proxy
+            """.trimIndent()
+            val code = """
+                function main(config) {
+                    delete config.hosts;
+                    config.mode = 'global';
+                    return config;
+                }
+            """.trimIndent()
+            val result = ConfigScriptEngine.previewScript(rawYaml = providerYaml, code = code)
+            assertTrue("script failed: ${result.errorMessage}", result.success)
+            val parsed = YamlSupport.create().load<Map<String, Any?>>(result.outputYaml)
+            assertFalse("deleted top-level key 'hosts' must not reappear", parsed.containsKey("hosts"))
+            assertTrue(parsed["proxy-providers"] is Map<*, *>)
+            assertTrue(parsed["proxy-groups"] is List<*>)
+            assertTrue("modified protected key 'mode' should be reported", result.strippedProtectedKeys.contains("mode"))
+            assertTrue(result.consoleLogs.any { it.contains("受保护配置项") && it.contains("mode") })
         }
-        val parsed = YamlSupport.create().load<Any?>(dagYaml)
-        assertThrows(IllegalStateException::class.java) {
-            ConfigScriptEngine.anyToJsonElement(parsed)
-        }
-        assertThrows(IllegalStateException::class.java) {
-            ConfigScriptEngine.normalizeYamlData(parsed)
-        }
+
+    @Test
+    fun `YAML override supports prepend-rules, append-rules before MATCH, and deep-merging maps`() = runBlocking {
+        val baseYaml = """
+            hosts:
+              a.local: 10.0.0.1
+            rule-providers:
+              base-rules:
+                type: http
+                url: https://example.com/base.yaml
+            rules:
+              - DOMAIN-SUFFIX,google.com,Proxy
+              - MATCH,DIRECT
+        """.trimIndent()
+        val snippet = """
+            prepend-rules:
+              - DOMAIN,top.example,REJECT
+            append-rules:
+              - DOMAIN,before-match.example,Proxy
+            hosts:
+              b.local: 10.0.0.2
+            rule-providers:
+              extra-rules:
+                type: http
+                url: https://example.com/extra.yaml
+        """.trimIndent()
+        val result = ConfigScriptEngine.previewScript(rawYaml = baseYaml, code = snippet)
+        assertTrue(result.success)
+        val parsed = YamlSupport.create().load<Map<String, Any?>>(result.outputYaml)
+        assertFalse(parsed.containsKey("prepend-rules"))
+        assertFalse(parsed.containsKey("append-rules"))
+        val rules = (parsed["rules"] as List<*>).map { it.toString() }
+        assertEquals(
+            listOf(
+                "DOMAIN,top.example,REJECT",
+                "DOMAIN-SUFFIX,google.com,Proxy",
+                "DOMAIN,before-match.example,Proxy",
+                "MATCH,DIRECT"
+            ),
+            rules
+        )
+        val hosts = parsed["hosts"] as Map<*, *>
+        assertEquals("10.0.0.1", hosts["a.local"])
+        assertEquals("10.0.0.2", hosts["b.local"])
+        val ruleProviders = parsed["rule-providers"] as Map<*, *>
+        assertTrue(ruleProviders.containsKey("base-rules"))
+        assertTrue(ruleProviders.containsKey("extra-rules"))
     }
 
     @Test

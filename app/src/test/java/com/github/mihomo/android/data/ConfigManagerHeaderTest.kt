@@ -52,8 +52,9 @@ class ConfigManagerHeaderTest {
         assertTrue(skipAuth!!.contains("127.0.0.1"))
         assertTrue(skipAuth.contains("::1"))
 
-        // Same switch without a password: no auth keys at all.
+        // Fail-Closed invariant (AND-01): without a password, allow-lan is forcibly degraded to false.
         val withoutPassword = Yaml().load<Map<String, Any?>>(header(options(allowLan = true, lanPassword = "")))
+        assertEquals(false, withoutPassword["allow-lan"])
         assertFalse(withoutPassword.containsKey("authentication"))
         assertFalse(withoutPassword.containsKey("skip-auth-prefixes"))
 
@@ -170,11 +171,76 @@ class ConfigManagerHeaderTest {
     }
 
     @Test
-    fun `geox-url mmdb points to geoip metadb consistently with single geo db`() {
+    fun `geox-url maps geoip to dat and mmdb to metadb while enforcing memconservative loader`() {
         val parsed = Yaml().load<Map<String, Any?>>(header(options()))
         assertEquals(false, parsed["geodata-mode"])
+        assertEquals("memconservative", parsed["geodata-loader"])
         val geoxUrl = parsed["geox-url"] as Map<*, *>
+        assertTrue(geoxUrl["geoip"].toString().endsWith("/geoip.dat"))
+        assertTrue(geoxUrl["geosite"].toString().endsWith("/geosite.dat"))
         assertTrue(geoxUrl["mmdb"].toString().endsWith("/geoip.metadb"))
-        assertEquals(geoxUrl["geoip"], geoxUrl["mmdb"])
+    }
+
+    @Test
+    fun `mixed DoH and plaintext UDP resolvers separate plaintext IPs into default-nameserver`() {
+        val mixedNameservers = ConfigSanitizer.formatDnsSettingYaml(
+            "https://223.5.5.5/dns-query, https://doh.pub/dns-query, 223.5.5.5, 119.29.29.29",
+            ConfigSanitizer.DEFAULT_NAMESERVERS
+        )
+        val mixedFallbacks = ConfigSanitizer.formatDnsSettingYaml(
+            "https://1.1.1.1/dns-query, https://8.8.8.8/dns-query, 1.1.1.1, 8.8.8.8",
+            ConfigSanitizer.DEFAULT_FALLBACK_SERVERS
+        )
+        val parsed = Yaml().load<Map<String, Any?>>(
+            ConfigManager.buildRuntimeHeader(options(), mixedNameservers, mixedFallbacks)
+        )
+        val dns = parsed["dns"] as Map<*, *>
+        assertEquals(listOf("https://223.5.5.5/dns-query", "https://doh.pub/dns-query"), dns["nameserver"])
+        assertEquals(listOf("https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"), dns["fallback"])
+        val defaults = (dns["default-nameserver"] as List<*>).map { it.toString() }
+        assertTrue(defaults.containsAll(listOf("223.5.5.5", "119.29.29.29", "1.1.1.1", "8.8.8.8")))
+        assertEquals("arc", dns["cache-algorithm"])
+        assertEquals(true, dns["respect-rules"])
+        assertEquals(
+            listOf("https://223.5.5.5/dns-query", "https://doh.pub/dns-query"),
+            dns["proxy-server-nameserver"]
+        )
+        val fakeIpFilter = (dns["fake-ip-filter"] as List<*>).map { it.toString() }
+        assertTrue(fakeIpFilter.contains("+.pool.ntp.org"))
+        assertTrue(fakeIpFilter.contains("+.stun.*.*"))
+        assertTrue(fakeIpFilter.contains("*.home.arpa"))
+        val profile = parsed["profile"] as Map<*, *>
+        assertEquals(true, profile["store-selected"])
+        assertEquals(true, profile["store-fake-ip"])
+    }
+
+    @Test
+    fun `header safely injects whitelisted nameserver-policy and updates subscription UA`() {
+        val raw = """
+            dns:
+              enable: true
+              nameserver-policy:
+                "geosite:cn": "https://223.5.5.5/dns-query"
+                "+.corp.internal":
+                  - "10.0.0.53"
+                "bad key\nallow-lan: true": "1.1.1.1"
+            proxies: []
+        """.trimIndent()
+        val policy = ConfigValidation.extractSafeNameserverPolicy(raw)
+        assertEquals(listOf("https://223.5.5.5/dns-query"), policy["geosite:cn"])
+        assertEquals(listOf("10.0.0.53"), policy["+.corp.internal"])
+        assertEquals(2, policy.size)
+
+        val headerYaml = ConfigManager.buildRuntimeHeader(
+            options().copy(nameserverPolicy = policy),
+            nameserversYaml,
+            fallbackYaml
+        )
+        val parsed = Yaml().load<Map<String, Any?>>(headerYaml)
+        val dns = parsed["dns"] as Map<*, *>
+        val renderedPolicy = dns["nameserver-policy"] as Map<*, *>
+        assertEquals(listOf("https://223.5.5.5/dns-query"), renderedPolicy["geosite:cn"])
+        assertEquals(listOf("10.0.0.53"), renderedPolicy["+.corp.internal"])
+        assertTrue(ConfigManager.SUBSCRIPTION_USER_AGENT.contains("1.19.20"))
     }
 }

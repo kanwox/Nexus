@@ -4,28 +4,34 @@ import org.yaml.snakeyaml.DumperOptions
 import org.yaml.snakeyaml.LoaderOptions
 import org.yaml.snakeyaml.Yaml
 import org.yaml.snakeyaml.constructor.SafeConstructor
+import org.yaml.snakeyaml.error.YAMLException
 import org.yaml.snakeyaml.nodes.NodeId
 import org.yaml.snakeyaml.nodes.Tag
 import org.yaml.snakeyaml.representer.Representer
 import org.yaml.snakeyaml.resolver.Resolver
+import java.util.Locale
 
 /**
  * One place that defines how the app parses and re-serializes user/subscription YAML.
  *
- * Two SnakeYAML defaults used to be wrong for this app:
- *  - the loader rejected documents above 3 MB (`codePointLimit`), which silently pushed
- *    large subscriptions onto the lossy text fallback and dropped every per-profile
- *    override (prepend rules / hosts / plaintext-DNS reject);
- *  - the YAML 1.1 resolver turned bare `on/off/yes/no` scalars into booleans, so a proxy
- *    named `on` or a password `yes` came back out of the dump as `true`.
+ * Hardens SnakeYAML defaults for Clash/Mihomo subscriptions:
+ *  - raises `codePointLimit` to 25M chars so large subscriptions stay on the structured path;
+ *  - uses a YAML 1.2-style resolver so `on/off/yes/no`, leading-zero strings like Reality
+ *    `short-id: 01234567`, sexagesimals (`12:34`), and bare dates stay plain strings;
+ *  - allows up to 512 collection aliases for legitimate proxy-group templates while enforcing
+ *    a post-expansion node & nesting budget inside [BoundedSafeConstructor] to stop Billion
+ *    Laughs alias bombs.
  *
- * [create] therefore always uses [SafeConstructor] (no global tags), a 100 MB code point
- * limit and a YAML 1.2-style boolean resolver. Callers must not share a [Yaml] instance
- * between threads: SnakeYAML's parser carries per-load state, so create one per operation.
+ * Callers must not share a [Yaml] instance between threads: SnakeYAML's parser carries
+ * per-load state, so create one per operation.
  */
 internal object YamlSupport {
     private const val CODE_POINT_LIMIT = 25 * 1024 * 1024
-    private const val MAX_ALIASES_FOR_COLLECTIONS = 64
+    internal const val MAX_ALIASES_FOR_COLLECTIONS = 512
+    internal const val MAX_EXPANDED_NODES = 1_000_000
+    internal const val MAX_NESTING_DEPTH = 64
+
+    private val LEADING_ZERO_INT_REGEX = Regex("""^[+-]?0[0-9_]+$""")
 
     /** Block style + two-space indent; wide lines so long rules/URLs are never folded. */
     fun dumperOptions(): DumperOptions = DumperOptions().apply {
@@ -41,14 +47,11 @@ internal object YamlSupport {
     fun create(): Yaml {
         val loaderOptions = LoaderOptions().apply {
             codePointLimit = CODE_POINT_LIMIT
-            // Tightened from 1000 to 64 to block Billion-Laughs YAML alias bombs while still
-            // permitting modest shared proxy template anchors; DAG traversal limits in
-            // ConfigScriptEngine provide a second cap against exponential fan-out.
             maxAliasesForCollections = MAX_ALIASES_FOR_COLLECTIONS
         }
         val dumperOptions = dumperOptions()
         return Yaml(
-            SafeConstructor(loaderOptions),
+            BoundedSafeConstructor(loaderOptions, MAX_EXPANDED_NODES, MAX_NESTING_DEPTH),
             Representer(dumperOptions),
             dumperOptions,
             loaderOptions,
@@ -56,15 +59,69 @@ internal object YamlSupport {
         )
     }
 
-    /** Keeps YAML 1.1's `yes/no/on/off` as plain strings; only `true`/`false` are booleans. */
+    private class BoundedSafeConstructor(
+        loaderOptions: LoaderOptions,
+        private val maxNodes: Int,
+        private val maxDepth: Int
+    ) : SafeConstructor(loaderOptions) {
+        override fun getData(): Any? {
+            val result = super.getData()
+            verifyExpandedBudget(result, depth = 0, counter = IntArray(1))
+            return result
+        }
+
+        override fun getSingleData(type: Class<*>?): Any? {
+            val result = super.getSingleData(type)
+            verifyExpandedBudget(result, depth = 0, counter = IntArray(1))
+            return result
+        }
+
+        private fun verifyExpandedBudget(value: Any?, depth: Int, counter: IntArray) {
+            if (depth > maxDepth) {
+                throw YAMLException("YAML nesting depth exceeds limit ($maxDepth)")
+            }
+            if (++counter[0] > maxNodes) {
+                throw YAMLException("YAML expanded node count exceeds limit ($maxNodes)")
+            }
+            when (value) {
+                is Map<*, *> -> {
+                    for ((k, v) in value) {
+                        verifyExpandedBudget(k, depth + 1, counter)
+                        verifyExpandedBudget(v, depth + 1, counter)
+                    }
+                }
+                is List<*> -> {
+                    for (item in value) {
+                        verifyExpandedBudget(item, depth + 1, counter)
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Prevents YAML 1.1 implicit type coercions that corrupt Mihomo configs:
+     * - `yes/no/on/off` stay strings (only `true`/`false` are booleans);
+     * - leading-zero digits (e.g. Reality `short-id: 01234567`) stay strings instead of octal ints;
+     * - sexagesimals (`12:34`) stay strings instead of base-60 numbers;
+     * - bare dates/timestamps stay strings instead of `java.util.Date`.
+     */
     private class Yaml12Resolver : Resolver() {
         override fun resolve(kind: NodeId, value: String?, implicit: Boolean): Tag {
             val tag = super.resolve(kind, value, implicit)
-            if (implicit && tag == Tag.BOOL && value != null) {
-                val normalized = value.lowercase(java.util.Locale.ROOT)
-                if (normalized != "true" && normalized != "false") return Tag.STR
+            if (!implicit || value == null) return tag
+            return when (tag) {
+                Tag.BOOL -> {
+                    val normalized = value.lowercase(Locale.ROOT)
+                    if (normalized == "true" || normalized == "false") tag else Tag.STR
+                }
+                Tag.INT -> {
+                    if (value.contains(':') || LEADING_ZERO_INT_REGEX.matches(value)) Tag.STR else tag
+                }
+                Tag.FLOAT -> if (value.contains(':')) Tag.STR else tag
+                Tag.TIMESTAMP -> Tag.STR
+                else -> tag
             }
-            return tag
         }
     }
 }

@@ -3,6 +3,8 @@
 package com.github.mihomo.android.data
 
 import android.content.Context
+import android.util.Log
+import com.github.mihomo.android.core.ClashCore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -16,7 +18,6 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.util.concurrent.TimeUnit
 
 /**
  * Identifies one geo database file the core loads from its home directory
@@ -32,17 +33,26 @@ sealed class GeoFile(val fileName: String, val displayName: String) {
     /** The domain→category database (protobuf format). */
     object GeoSiteDat : GeoFile("geosite.dat", "GeoSite")
 
+    /** Primary same-origin GitHub release download URL matching [checksumUrl]. */
     val downloadUrl: String get() = "$RELEASE_BASE$fileName"
 
-    /** Official GitHub release SHA-256 checksum URL for verifying CDN payloads. */
+    /** CDN mirror fallback URL (always verified against [checksumUrl]). */
+    val cdnDownloadUrl: String get() = "$CDN_FALLBACK_BASE$fileName"
+
+    /** Official GitHub release SHA-256 checksum URL for verifying downloaded payloads. */
     val checksumUrl: String get() = "$CHECKSUM_BASE$fileName.sha256sum"
+
+    /** Ordered download candidate URLs: same-origin GitHub release first, CDN mirror fallback. */
+    val candidateDownloadUrls: List<String> get() = listOf(downloadUrl, cdnDownloadUrl)
 
     /** Where the core expects the file to live. */
     fun fileIn(context: Context): File = GeoDataManager.clashHome(context).resolve(fileName)
 
     companion object {
-        const val RELEASE_BASE = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/"
-        const val CHECKSUM_BASE = "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/"
+        const val GITHUB_RELEASE_BASE = "https://github.com/MetaCubeX/meta-rules-dat/releases/latest/download/"
+        const val CDN_FALLBACK_BASE = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/"
+        const val RELEASE_BASE = GITHUB_RELEASE_BASE
+        const val CHECKSUM_BASE = GITHUB_RELEASE_BASE
 
         // Lazy initialization avoids the JVM sealed-class/object <clinit> cycle where
         // accessing GeoIpMetadb first used to capture a null INSTANCE inside Companion.all.
@@ -75,6 +85,7 @@ object GeoDataManager {
     /** Upper bound on a geo database stream (50 MiB) so a rogue response cannot exhaust storage/RAM. */
     internal const val MAX_GEO_FILE_BYTES = 50L * 1024L * 1024L
 
+    private const val TAG = "GeoDataManager"
     private const val HEADER_INSPECT_BYTES = 512
     private const val MAXMIND_TAIL_SEARCH_BYTES = 128 * 1024
     private const val PROTOBUF_OUTER_TAG = 0x0A
@@ -154,7 +165,7 @@ object GeoDataManager {
     // Internals (kept small and side-effect-light for unit testing)
     // ------------------------------------------------------------------
 
-    private fun performUpdateGeoFile(appContext: Context, which: GeoFile): Long {
+    private suspend fun performUpdateGeoFile(appContext: Context, which: GeoFile): Long {
         val target = which.fileIn(appContext)
         val staging = File(target.parentFile, "${which.fileName}.update.tmp")
         staging.parentFile?.mkdirs()
@@ -173,15 +184,42 @@ object GeoDataManager {
             }
             val expectedSha256 = fetchExpectedSha256(clients, which)
                 ?: error("failed to fetch official SHA-256 checksum for ${which.fileName}")
-            val downloaded = clients.firstNotNullOfOrNull { client ->
-                tryDownloadAndValidate(client, which, staging, expectedSha256)
-            } ?: error("download or SHA-256 verification failed via direct connection and local proxy")
+            val downloaded = downloadFromCandidates(clients, which, staging, expectedSha256)
+                ?: error("download or SHA-256 verification failed via GitHub release and CDN mirror")
 
             atomicReplace(downloaded, target)
+            reloadGeoIfCoreRunning(appContext, which)
             return target.length()
         } finally {
             staging.delete()
         }
+    }
+
+    private fun downloadFromCandidates(
+        clients: List<OkHttpClient>,
+        which: GeoFile,
+        staging: File,
+        expectedSha256: String
+    ): File? {
+        for (url in which.candidateDownloadUrls) {
+            for (client in clients) {
+                val result = tryDownloadAndValidate(client, url, which, staging, expectedSha256)
+                if (result != null) return result
+            }
+        }
+        return null
+    }
+
+    private suspend fun reloadGeoIfCoreRunning(appContext: Context, which: GeoFile) {
+        if (!ClashCore.isCoreLoaded) return
+        val apiReloaded = runCatching { MihomoApi.reloadGeo() }.getOrDefault(false)
+        if (apiReloaded) {
+            Log.i(TAG, "Hot-reloaded geo database via REST API after updating ${which.fileName}")
+            return
+        }
+        Log.w(TAG, "REST POST /configs/geo failed after updating ${which.fileName}; falling back to config reload")
+        runCatching { ClashCore.reloadActiveConfig(appContext) }
+            .onFailure { Log.w(TAG, "Fallback config reload after geo update failed", it) }
     }
 
     private fun fetchExpectedSha256(clients: List<OkHttpClient>, which: GeoFile): String? {
@@ -230,11 +268,12 @@ object GeoDataManager {
 
     private fun tryDownloadAndValidate(
         client: OkHttpClient,
+        url: String,
         which: GeoFile,
         staging: File,
         expectedSha256: String? = null
     ): File? {
-        val downloaded = tryDownload(client, which.downloadUrl, staging) ?: return null
+        val downloaded = tryDownload(client, url, staging) ?: return null
         return runCatching {
             validateDownload(downloaded, which)
             if (expectedSha256 != null) {
@@ -424,6 +463,31 @@ object GeoDataManager {
     }
 
     /**
+     * Parses the MaxMind DB metadata section following `\xAB\xCD\xEFMaxMind.com` and returns
+     * its `build_epoch` timestamp in epoch milliseconds, or `null` if unavailable/malformed.
+     */
+    fun readGeoIpBuildEpochMillis(file: File): Long? {
+        if (!file.isFile) return null
+        val length = file.length()
+        if (length <= MAXMIND_METADATA_MARKER.size) return null
+        return runCatching {
+            val tailSize = minOf(length, MAXMIND_TAIL_SEARCH_BYTES.toLong()).toInt()
+            val tail = ByteArray(tailSize)
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(length - tailSize)
+                raf.readFully(tail)
+            }
+            val markerIdx = lastIndexOfSubArray(tail, MAXMIND_METADATA_MARKER)
+            if (markerIdx < 0) return null
+            val metaStart = markerIdx + MAXMIND_METADATA_MARKER.size
+            if (metaStart >= tail.size) return null
+            MaxMindMetadataReader(tail, metaStart).readBuildEpochSeconds()
+                ?.takeIf { it > 0L }
+                ?.times(1000L)
+        }.getOrNull()
+    }
+
+    /**
      * Validates that [file] contains the MaxMind DB metadata marker (`\xAB\xCD\xEFMaxMind.com`)
      * within its trailing metadata window, followed by at least one metadata byte.
      */
@@ -486,5 +550,141 @@ object GeoDataManager {
         if (!moved || !target.isFile || target.length() == 0L) {
             error("atomic replace of ${target.name} failed")
         }
+    }
+}
+
+private const val MAXMIND_TYPE_EXTENDED = 0
+private const val MAXMIND_TYPE_POINTER = 1
+private const val MAXMIND_TYPE_UTF8_STRING = 2
+private const val MAXMIND_TYPE_DOUBLE = 3
+private const val MAXMIND_TYPE_BYTES = 4
+private const val MAXMIND_TYPE_UINT16 = 5
+private const val MAXMIND_TYPE_UINT32 = 6
+private const val MAXMIND_TYPE_MAP = 7
+private const val MAXMIND_TYPE_INT32 = 8
+private const val MAXMIND_TYPE_UINT64 = 9
+private const val MAXMIND_TYPE_UINT128 = 10
+private const val MAXMIND_TYPE_ARRAY = 11
+private const val MAXMIND_TYPE_CONTAINER = 12
+private const val MAXMIND_TYPE_END_MARKER = 13
+private const val MAXMIND_TYPE_BOOLEAN = 14
+private const val MAXMIND_TYPE_FLOAT = 15
+private const val MAXMIND_MAX_DEPTH = 16
+
+/** Minimal bounds-checked MaxMind DB v2 metadata map decoder for reading `build_epoch`. */
+private class MaxMindMetadataReader(
+    private val data: ByteArray,
+    private var pos: Int
+) {
+    fun readBuildEpochSeconds(): Long? {
+        val (type, size) = readControlHeader() ?: return null
+        if (type != MAXMIND_TYPE_MAP) return null
+        repeat(size) {
+            val key = readUtf8String() ?: return null
+            if (key == "build_epoch") {
+                return readUnsignedLong()
+            }
+            if (!skipValue(depth = 0)) return null
+        }
+        return null
+    }
+
+    private fun readControlHeader(): Pair<Int, Int>? {
+        if (pos >= data.size) return null
+        val ctrl = data[pos++].toInt() and 0xFF
+        var type = (ctrl ushr 5) and 0x07
+        val sizeField = ctrl and 0x1F
+        if (type == MAXMIND_TYPE_EXTENDED) {
+            if (pos >= data.size) return null
+            type = (data[pos++].toInt() and 0xFF) + 7
+        }
+        if (type == MAXMIND_TYPE_POINTER) {
+            val ptrSize = ((ctrl ushr 3) and 0x03) + 1
+            return if (pos + ptrSize <= data.size) {
+                type to ptrSize
+            } else {
+                null
+            }
+        }
+        val size = when {
+            type == MAXMIND_TYPE_BOOLEAN -> 0
+            sizeField < 29 -> sizeField
+            sizeField == 29 -> readUnsignedBytes(1)?.plus(29) ?: return null
+            sizeField == 30 -> readUnsignedBytes(2)?.plus(285) ?: return null
+            else -> readUnsignedBytes(3)?.plus(65_821) ?: return null
+        }
+        return type to size
+    }
+
+    private fun readUnsignedBytes(count: Int): Int? {
+        if (pos + count > data.size) return null
+        var value = 0
+        repeat(count) {
+            value = (value shl 8) or (data[pos++].toInt() and 0xFF)
+        }
+        return value
+    }
+
+    private fun readUtf8String(): String? {
+        val (type, size) = readControlHeader() ?: return null
+        if (type != MAXMIND_TYPE_UTF8_STRING || size < 0 || pos + size > data.size) return null
+        val result = String(data, pos, size, Charsets.UTF_8)
+        pos += size
+        return result
+    }
+
+    private fun readUnsignedLong(): Long? {
+        val (type, size) = readControlHeader() ?: return null
+        val isUnsigned = type == MAXMIND_TYPE_UINT16 || type == MAXMIND_TYPE_UINT32 || type == MAXMIND_TYPE_UINT64
+        val validRange = size in 0..8 && pos + size <= data.size
+        if (!isUnsigned || !validRange) return null
+        var value = 0L
+        repeat(size) {
+            value = (value shl 8) or (data[pos++].toLong() and 0xFFL)
+        }
+        return value
+    }
+
+    private fun skipValue(depth: Int): Boolean {
+        if (depth > MAXMIND_MAX_DEPTH) return false
+        val (type, size) = readControlHeader() ?: return false
+        return when (type) {
+            MAXMIND_TYPE_POINTER,
+            MAXMIND_TYPE_UTF8_STRING,
+            MAXMIND_TYPE_BYTES,
+            MAXMIND_TYPE_UINT16,
+            MAXMIND_TYPE_UINT32,
+            MAXMIND_TYPE_INT32,
+            MAXMIND_TYPE_UINT64,
+            MAXMIND_TYPE_UINT128,
+            MAXMIND_TYPE_DOUBLE,
+            MAXMIND_TYPE_FLOAT -> advance(size)
+            MAXMIND_TYPE_BOOLEAN,
+            MAXMIND_TYPE_END_MARKER -> true
+            MAXMIND_TYPE_MAP -> skipPairs(size, depth + 1)
+            MAXMIND_TYPE_ARRAY,
+            MAXMIND_TYPE_CONTAINER -> skipItems(size, depth + 1)
+            else -> false
+        }
+    }
+
+    private fun advance(count: Int): Boolean {
+        if (count < 0 || pos + count > data.size) return false
+        pos += count
+        return true
+    }
+
+    private fun skipPairs(pairCount: Int, nextDepth: Int): Boolean {
+        repeat(pairCount) {
+            if (!skipValue(nextDepth) || !skipValue(nextDepth)) return false
+        }
+        return true
+    }
+
+    private fun skipItems(itemCount: Int, nextDepth: Int): Boolean {
+        repeat(itemCount) {
+            if (!skipValue(nextDepth)) return false
+        }
+        return true
     }
 }
