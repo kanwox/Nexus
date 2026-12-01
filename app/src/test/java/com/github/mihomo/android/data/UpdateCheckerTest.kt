@@ -108,4 +108,17 @@ class UpdateCheckerTest {
         val invalidPortClients = UpdateChecker.candidateClients(mixedPort = 0, vpnRunning = true)
         assertEquals(listOf(UpdateChecker.httpClient), invalidPortClients)
     }
+
+    @Test
+    fun `isTrustedReleaseUrl enforces exact GitHub host allowlist and rejects wildcard usercontent subdomains`() {
+        assertTrue(UpdateChecker.isTrustedReleaseUrl("https://github.com/kanwox/Nexus/releases/download/v1.0/app.apk"))
+        assertTrue(UpdateChecker.isTrustedReleaseUrl("https://api.github.com/repos/kanwox/Nexus/releases/latest"))
+        assertTrue(UpdateChecker.isTrustedReleaseUrl("https://objects.githubusercontent.com/github-production-release-asset/123"))
+        assertTrue(UpdateChecker.isTrustedReleaseUrl("https://release-assets.githubusercontent.com/github-production-release-asset/123"))
+
+        assertFalse(UpdateChecker.isTrustedReleaseUrl("https://raw.githubusercontent.com/attacker/repo/main/evil.apk"))
+        assertFalse(UpdateChecker.isTrustedReleaseUrl("https://gist.githubusercontent.com/attacker/123/raw/evil.apk"))
+        assertFalse(UpdateChecker.isTrustedReleaseUrl("http://objects.githubusercontent.com/123"))
+        assertFalse(UpdateChecker.isTrustedReleaseUrl("https://evil.com/github.com/app.apk"))
+    }
 }

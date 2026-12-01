@@ -1,3 +1,5 @@
+@file:Suppress("InjectDispatcher")
+
 package com.github.mihomo.android.service
 
 import android.content.Intent
@@ -5,8 +7,12 @@ import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.lifecycle.lifecycleScope
 import com.github.mihomo.android.data.ConfigManager
 import com.github.mihomo.android.ui.MainActivity
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Transparent trampoline Activity launched from the Quick Settings tile.
@@ -36,7 +42,17 @@ class TileVpnLaunchActivity : ComponentActivity() {
             savedInstanceState?.getBoolean(KEY_WAITING_FOR_PERMISSION, false) ?: false
         if (waitingForPermission) return
 
-        val hasProfiles = runCatching { ConfigManager.getProfiles(this).isNotEmpty() }.getOrDefault(true)
+        val appContext = applicationContext
+        lifecycleScope.launch {
+            val hasProfiles = withContext(Dispatchers.IO) {
+                runCatching { ConfigManager.getProfiles(appContext).isNotEmpty() }.getOrDefault(true)
+            }
+            if (isFinishing || isDestroyed) return@launch
+            continueLaunchAfterProfileCheck(hasProfiles)
+        }
+    }
+
+    private fun continueLaunchAfterProfileCheck(hasProfiles: Boolean) {
         if (!hasProfiles) {
             runCatching {
                 startActivity(

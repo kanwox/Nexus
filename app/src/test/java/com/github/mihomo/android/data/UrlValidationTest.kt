@@ -151,22 +151,70 @@ class UrlValidationTest {
     }
 
     @Test
-    fun `embedded private IPv4 inside IPv6 transition literals is rejected`() {
-        val mapped = listOf(
-            "http://[::ffff:127.0.0.1]/sub",
-            "http://[::ffff:7f00:1]/sub",
+    fun `embedded private IPv4 inside IPv6 transition literals honors allowPrivateHosts and always blocks reserved ranges`() {
+        val alwaysBlocked = listOf(
             "http://[::ffff:169.254.169.254]/latest/meta-data",
-            "http://[::ffff:192.168.1.10]/sub",
-            "http://[::127.0.0.1]/sub",
             "http://[::169.254.169.254]/latest/meta-data",
             "http://[64:ff9b::169.254.169.254]/sub",
+            "http://[::ffff:198.18.0.1]/sub",
+            "http://[64:ff9b:1::1.2.3.4]/sub",
+            "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/sub",
+            "http://[100::1]/sub"
+        )
+        for (url in alwaysBlocked) {
+            assertThrows("expected block for $url", SsrfBlockedException::class.java) {
+                requireSecureRemoteUrl(url, allowPrivateHosts = true)
+            }
+            assertThrows("expected block for $url", SsrfBlockedException::class.java) {
+                requireSecureRemoteUrl(url, allowPrivateHosts = false)
+            }
+        }
+
+        val privateEmbedded = listOf(
+            "http://[::ffff:127.0.0.1]/sub",
+            "http://[::ffff:7f00:1]/sub",
+            "http://[::ffff:192.168.1.10]/sub",
+            "http://[::127.0.0.1]/sub",
+            "http://[64:ff9b::192.168.1.10]/sub",
             "http://[2002:7f00:0001::]/sub"
         )
-        for (url in mapped) {
-            assertThrows(SsrfBlockedException::class.java) {
+        for (url in privateEmbedded) {
+            assertThrows("expected block when allowPrivateHosts=false for $url", SsrfBlockedException::class.java) {
+                requireSecureRemoteUrl(url, allowPrivateHosts = false)
+            }
+            // Private embedded IPv4 is allowed when the user explicitly opts into private hosts
+            requireSecureRemoteUrl(url, allowPrivateHosts = true)
+        }
+    }
+
+    @Test
+    fun `special reserved IPv4 and IPv6 ranges are always blocked`() {
+        val reserved = listOf(
+            "http://198.18.0.1/sub",
+            "http://198.19.255.254/sub",
+            "http://240.0.0.1/sub",
+            "http://255.255.255.255/sub",
+            "http://192.0.0.1/sub",
+            "http://192.0.2.1/sub",
+            "http://198.51.100.1/sub",
+            "http://203.0.113.1/sub",
+            "http://[2001::1]/sub",
+            "http://[64:ff9b:1::1]/sub",
+            "http://[100::abcd]/sub"
+        )
+        for (url in reserved) {
+            assertThrows("expected reserved range block for $url", SsrfBlockedException::class.java) {
                 requireSecureRemoteUrl(url, allowPrivateHosts = true)
             }
         }
+    }
+
+    @Test
+    fun `parseLiteralAddress rejects non-literal colon strings without DNS lookup`() {
+        assertEquals(null, parseLiteralAddress("not:an:ipv6:host"))
+        assertEquals(null, parseLiteralAddress("example.com"))
+        assertTrue(parseLiteralAddress("2001:4860:4860::8888") != null)
+        assertTrue(parseLiteralAddress("::ffff:192.168.1.10") != null)
     }
 
     @Test
@@ -200,29 +248,36 @@ class UrlValidationTest {
     }
 
     @Test
-    fun `validateResolvedAddresses blocks forbidden IPs and honors allowPrivateHosts`() {
-        assertThrows(UnknownHostException::class.java) {
+    fun `validateResolvedAddresses blocks forbidden IPs with SsrfBlockedDnsException and honors allowPrivateHosts`() {
+        assertThrows(SsrfBlockedDnsException::class.java) {
             validateResolvedAddresses(
                 "rebind.example.com",
                 listOf(InetAddress.getByName("169.254.169.254")),
                 allowPrivateHosts = true
             )
         }
-        assertThrows(UnknownHostException::class.java) {
+        assertThrows(SsrfBlockedDnsException::class.java) {
             validateResolvedAddresses(
                 "rebind.example.com",
                 listOf(InetAddress.getByName("0.1.2.3")),
                 allowPrivateHosts = true
             )
         }
-        assertThrows(UnknownHostException::class.java) {
+        assertThrows(SsrfBlockedDnsException::class.java) {
+            validateResolvedAddresses(
+                "rebind.example.com",
+                listOf(InetAddress.getByName("198.18.0.1")),
+                allowPrivateHosts = true
+            )
+        }
+        assertThrows(SsrfBlockedDnsException::class.java) {
             validateResolvedAddresses(
                 "rebind.example.com",
                 listOf(InetAddress.getByName("127.0.0.1")),
                 allowPrivateHosts = false
             )
         }
-        assertThrows(UnknownHostException::class.java) {
+        assertThrows(SsrfBlockedDnsException::class.java) {
             validateResolvedAddresses(
                 "rebind.example.com",
                 listOf(InetAddress.getByName("100.64.0.1")),

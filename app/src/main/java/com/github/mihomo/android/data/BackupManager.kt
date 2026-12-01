@@ -15,6 +15,7 @@ import java.io.OutputStreamWriter
 import java.nio.ByteBuffer
 import java.security.SecureRandom
 import java.util.Arrays
+import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
@@ -31,7 +32,7 @@ private const val GCM_TAG_BYTES = 16
 private const val KEY_LENGTH_BITS = 256
 private const val GCM_TAG_LENGTH_BITS = 128
 private const val MIN_PBKDF2_ITERATIONS = 10_000
-private const val MAX_PBKDF2_ITERATIONS = 5_000_000
+internal const val MAX_PBKDF2_ITERATIONS = 1_500_000
 
 /**
  * One exported profile: the YAML payload plus every piece of metadata the app layered on
@@ -80,16 +81,25 @@ data class BackupData(
 )
 
 /**
- * Outcome of a restore: how many items were imported and which ones failed.
+ * Outcome of a restore: how many items were merged in, per-category counts, and any
+ * per-item failures or security notices.
  *
- * The failures are plain, user-facing strings so the UI can show them directly; the
- * technical detail stays in logcat.
+ * Profiles and scripts are merged (appended without deleting existing user items) while
+ * settings are updated with security guards. [failures] holds user-facing notices and errors
+ * so existing UI dialogs surface them directly; [securityNotices] carries the security-guard
+ * subset for Wave 2 UI copy.
  */
 data class BackupImportResult(
     val imported: Int = 0,
     val failures: List<String> = emptyList(),
+    val importedProfiles: Int = 0,
+    val importedScripts: Int = 0,
+    val disabledScriptsForReview: Int = 0,
+    val securityNotices: List<String> = emptyList(),
+    val mergeMode: Boolean = true,
 ) {
     val hasFailures: Boolean get() = failures.isNotEmpty()
+    val hasSecurityNotices: Boolean get() = securityNotices.isNotEmpty()
 }
 
 /**
@@ -104,7 +114,14 @@ object BackupManager {
     private val MAGIC_PREFIX = "NEXUS_ENC_".toByteArray(Charsets.UTF_8)
 
     internal const val LEGACY_PBKDF2_ITERATIONS = 65_536
-    internal const val PBKDF2_ITERATIONS = 210_000
+    internal const val PBKDF2_ITERATIONS = 600_000
+
+    private val ALLOWED_TUNNEL_MODES = setOf("rule", "global", "direct")
+    private val ALLOWED_TUN_STACKS = setOf("mips", "gvisor")
+    private val ALLOWED_LOG_LEVELS = setOf("debug", "info", "warning", "error", "silent")
+    private val ALLOWED_PROXIES_VIEW_MODES = setOf("TABS", "LIST")
+    private val ALLOWED_NODE_SORT_MODES = setOf("DEFAULT", "DELAY", "NAME")
+    private val ALLOWED_APP_LANGUAGES = setOf("SYSTEM", "zh", "en", "ru")
 
     /**
      * Backup document versions this build can restore. An unknown version is rejected
@@ -246,11 +263,54 @@ object BackupManager {
         val rejected: Boolean = false,
     )
 
+    /** Outcome of restoring a high-risk boolean setting from an untrusted backup. */
+    internal data class SecurityFlagRestoreDecision(
+        val enabled: Boolean,
+        val blockedEscalation: Boolean = false,
+    )
+
+    /**
+     * Prevents an untrusted backup from silently escalating a security-sensitive switch
+     * (such as `allowPrivateSubscriptionHosts` or `scriptingEnabled`) from `false` to `true`.
+     */
+    internal fun decideSecurityFlagRestore(
+        wantsEnabled: Boolean,
+        currentlyEnabled: Boolean
+    ): SecurityFlagRestoreDecision = when {
+        !wantsEnabled -> SecurityFlagRestoreDecision(enabled = false, blockedEscalation = false)
+        currentlyEnabled -> SecurityFlagRestoreDecision(enabled = true, blockedEscalation = false)
+        else -> SecurityFlagRestoreDecision(enabled = false, blockedEscalation = true)
+    }
+
+    /**
+     * Validates and normalizes string-typed enum settings restored from a backup against an
+     * explicit allowlist, returning `null` for any unrecognized or injected value.
+     */
+    internal fun sanitizeRestoredEnumSetting(key: String, rawValue: String): String? {
+        val trimmed = rawValue.trim()
+        if (trimmed.isEmpty()) return null
+        return when (key) {
+            "tunnelMode" -> trimmed.lowercase(Locale.ROOT).takeIf { it in ALLOWED_TUNNEL_MODES }
+            "tunStack" -> trimmed.lowercase(Locale.ROOT).takeIf { it in ALLOWED_TUN_STACKS }
+            "logLevel" -> trimmed.lowercase(Locale.ROOT).takeIf { it in ALLOWED_LOG_LEVELS }
+            "proxiesViewMode" -> trimmed.uppercase(Locale.ROOT).takeIf { it in ALLOWED_PROXIES_VIEW_MODES }
+            "nodeSortMode" -> trimmed.uppercase(Locale.ROOT).takeIf { it in ALLOWED_NODE_SORT_MODES }
+            "appLanguage" -> normalizeAppLanguage(trimmed)
+            else -> null
+        }
+    }
+
+    private fun normalizeAppLanguage(raw: String): String? {
+        if (raw.equals("SYSTEM", ignoreCase = true)) return "SYSTEM"
+        val lower = raw.lowercase(Locale.ROOT)
+        return lower.takeIf { it in ALLOWED_APP_LANGUAGES }
+    }
+
     /**
      * Writes a full backup to [output] (the stream is closed here).
      *
      * If [password] is provided (and not blank), the payload is encrypted with
-     * AES-256-GCM (PBKDF2-HMAC-SHA256, 210,000 iterations) and the file starts with the
+     * AES-256-GCM (PBKDF2-HMAC-SHA256, 600,000 iterations) and the file starts with the
      * `NEXUS_ENC_V2` magic header (bound as AAD). A BLANK or null password is treated as
      * "no password" and produces a PLAINTEXT JSON document.
      */
@@ -300,8 +360,9 @@ object BackupManager {
     ): Result<Int> = importBackupDetailed(context, input, tooLargeMessage, password).map { it.imported }
 
     /**
-     * Restores a backup and reports WHICH items failed, so the UI can tell the user what
-     * did not make it in instead of only showing a count.
+     * Merges profiles and scripts from a backup without deleting existing user items, updates
+     * settings with security guards, and reports per-category counts, security notices, and
+     * any item failures.
      */
     fun importBackupDetailed(
         context: Context,
@@ -323,10 +384,24 @@ object BackupManager {
         }
 
         val settings = SettingsManager(context)
-        val allowPrivateHosts = settings.allowPrivateSubscriptionHosts
         val failures = mutableListOf<String>()
+        val securityNotices = mutableListOf<String>()
 
+        // Restore settings BEFORE profiles/scripts so `allowPrivateSubscriptionHosts` is read
+        // consistently after settings restoration (while still blocking silent true-escalation).
+        runBackupCatching { restoreSettings(settings, data.settings, securityNotices, failures) }
+            .onFailure {
+                Log.w(BACKUP_TAG, "Failed to restore settings", it)
+                failures += "设置恢复失败：${it.message ?: it.javaClass.simpleName}"
+            }
+
+        val allowPrivateHosts = settings.allowPrivateSubscriptionHosts
         val scriptRestore = restoreScriptsFromBackup(context, data.scripts, allowPrivateHosts, failures)
+        if (scriptRestore.disabledForReviewCount > 0) {
+            val notice = "出于安全考虑，导入的 ${scriptRestore.disabledForReviewCount} 个脚本已默认禁用，请审阅后再手动启用"
+            securityNotices += notice
+            failures += notice
+        }
         val profilesImported = restoreProfilesFromBackup(
             context = context,
             profiles = data.profiles,
@@ -335,16 +410,16 @@ object BackupManager {
             failures = failures
         )
 
-        runBackupCatching { restoreSettings(settings, data.settings) }
-            .onFailure {
-                Log.w(BACKUP_TAG, "Failed to restore settings", it)
-                failures += "设置恢复失败：${it.message ?: it.javaClass.simpleName}"
-            }
-
         ConfigManager.invalidateProfilesCache()
+        runCatching { SubscriptionUpdateWorker.syncSchedule(context) }
         BackupImportResult(
             imported = scriptRestore.importedCount + profilesImported,
-            failures = failures
+            failures = failures,
+            importedProfiles = profilesImported,
+            importedScripts = scriptRestore.importedCount,
+            disabledScriptsForReview = scriptRestore.disabledForReviewCount,
+            securityNotices = securityNotices,
+            mergeMode = true
         )
     }
 
@@ -372,7 +447,8 @@ private inline fun <T> runBackupCatching(block: () -> T): Result<T> = try {
 
 private data class ScriptRestoreSummary(
     val idMap: Map<String, String>,
-    val importedCount: Int
+    val importedCount: Int,
+    val disabledForReviewCount: Int
 )
 
 private class CipherChunkOutputStream(
@@ -473,6 +549,7 @@ private fun restoreScriptsFromBackup(
 ): ScriptRestoreSummary {
     val scriptIdMap = mutableMapOf<String, String>()
     var imported = 0
+    var disabledForReview = 0
     for (script in scripts) {
         runBackupCatching {
             if (script.code.isBlank()) return@runBackupCatching
@@ -482,6 +559,10 @@ private fun restoreScriptsFromBackup(
                     null
                 }
             } ?: ""
+            // Untrusted backup scripts are always imported disabled until the user reviews them.
+            if (script.enabled) {
+                disabledForReview++
+            }
             val rebuilt = ScriptManager.saveScript(
                 context = context,
                 existingId = null,
@@ -490,7 +571,7 @@ private fun restoreScriptsFromBackup(
                 pattern = script.pattern,
                 type = script.type,
                 code = script.code,
-                enabled = script.enabled
+                enabled = false
             )
             scriptIdMap[script.id] = rebuilt.id
             imported++
@@ -499,7 +580,7 @@ private fun restoreScriptsFromBackup(
             failures += "脚本「${script.name}」恢复失败：${it.message ?: it.javaClass.simpleName}"
         }
     }
-    return ScriptRestoreSummary(scriptIdMap, imported)
+    return ScriptRestoreSummary(scriptIdMap, imported, disabledForReview)
 }
 
 private fun restoreProfilesFromBackup(
@@ -875,6 +956,7 @@ private fun buildSettingsSnapshot(settings: SettingsManager): Map<String, String
     map["dnsFallbackServers"] = settings.dnsFallbackServers
     map["mixedPort"] = settings.mixedPort.toString()
     map["tunMtu"] = settings.tunMtu.toString()
+    @Suppress("DEPRECATION")
     map["killSwitchEnabled"] = settings.killSwitchEnabled.toString()
     map["allowBypassEnabled"] = settings.allowBypassEnabled.toString()
     map["allowPrivateSubscriptionHosts"] = settings.allowPrivateSubscriptionHosts.toString()
@@ -896,16 +978,30 @@ private fun buildSettingsSnapshot(settings: SettingsManager): Map<String, String
     return map
 }
 
-/** Writes each present key back; absent or malformed values are skipped silently. */
-private fun restoreSettings(settings: SettingsManager, map: Map<String, String>) {
-    restoreTunnelAndLanSettings(settings, map)
-    restoreDnsAndSecuritySettings(settings, map)
-    restoreUiAndNodeSettings(settings, map)
+/** Writes each present key back; unknown enum values are skipped and risky switches fail closed. */
+internal fun restoreSettings(
+    settings: SettingsManager,
+    map: Map<String, String>,
+    securityNotices: MutableList<String> = mutableListOf(),
+    failures: MutableList<String> = mutableListOf()
+) {
+    restoreTunnelAndLanSettings(settings, map, securityNotices, failures)
+    restoreDnsAndSecuritySettings(settings, map, securityNotices, failures)
+    restoreUiAndNodeSettings(settings, map, securityNotices, failures)
 }
 
-private fun restoreTunnelAndLanSettings(settings: SettingsManager, map: Map<String, String>) {
-    map["tunnelMode"]?.let { settings.tunnelMode = it }
-    map["tunStack"]?.let { settings.tunStack = it }
+private fun restoreTunnelAndLanSettings(
+    settings: SettingsManager,
+    map: Map<String, String>,
+    securityNotices: MutableList<String>,
+    failures: MutableList<String>
+) {
+    map["tunnelMode"]?.let { raw ->
+        BackupManager.sanitizeRestoredEnumSetting("tunnelMode", raw)?.let { settings.tunnelMode = it }
+    }
+    map["tunStack"]?.let { raw ->
+        BackupManager.sanitizeRestoredEnumSetting("tunStack", raw)?.let { settings.tunStack = it }
+    }
     map["perAppProxyMode"]?.let {
         try {
             settings.perAppProxyMode = PerAppProxyMode.valueOf(it)
@@ -923,17 +1019,30 @@ private fun restoreTunnelAndLanSettings(settings: SettingsManager, map: Map<Stri
         currentPassword = settings.allowLanPassword
     )
     if (decision.rejected) {
+        val notice = "备份中启用了局域网共享但没有访问密码，已保持局域网共享关闭（否则混合端口会在局域网上完全无鉴权开放）"
         Log.w(BACKUP_TAG, "Backup requested LAN sharing without a password; keeping LAN sharing disabled")
-        LogRepository.addLog(
-            "warning",
-            "备份中启用了局域网共享但没有访问密码，已保持局域网共享关闭（否则混合端口会在局域网上完全无鉴权开放）"
-        )
+        LogRepository.addLog("warning", notice)
+        securityNotices += notice
+        failures += notice
     }
-    decision.password?.let { settings.allowLanPassword = it }
-    settings.allowLan = decision.allowLan
+    val passwordSaved = decision.password?.let { settings.saveAllowLanPassword(it) } ?: true
+    if (!passwordSaved) {
+        val notice = "局域网共享密码加密保存失败，已保持局域网共享关闭"
+        Log.w(BACKUP_TAG, "Failed to encrypt restored LAN password; keeping LAN sharing disabled")
+        securityNotices += notice
+        failures += notice
+        settings.allowLan = false
+    } else {
+        settings.allowLan = decision.allowLan
+    }
 }
 
-private fun restoreDnsAndSecuritySettings(settings: SettingsManager, map: Map<String, String>) {
+private fun restoreDnsAndSecuritySettings(
+    settings: SettingsManager,
+    map: Map<String, String>,
+    securityNotices: MutableList<String>,
+    failures: MutableList<String>
+) {
     map["fakeIpEnabled"]?.let { settings.fakeIpEnabled = it == "true" }
     map["ipv6Enabled"]?.let { settings.ipv6Enabled = it == "true" }
     map["dnsIpv6Enabled"]?.let { settings.dnsIpv6Enabled = it == "true" }
@@ -945,27 +1054,71 @@ private fun restoreDnsAndSecuritySettings(settings: SettingsManager, map: Map<St
     }
     map["mixedPort"]?.let { value -> value.toIntOrNull()?.let { settings.mixedPort = it } }
     map["tunMtu"]?.let { value -> value.toIntOrNull()?.let { settings.tunMtu = it } }
+    @Suppress("DEPRECATION")
     map["killSwitchEnabled"]?.let { settings.killSwitchEnabled = it == "true" }
     map["allowBypassEnabled"]?.let { settings.allowBypassEnabled = it == "true" }
-    map["allowPrivateSubscriptionHosts"]?.let {
-        settings.allowPrivateSubscriptionHosts = it == "true"
+    map["allowPrivateSubscriptionHosts"]?.let { raw ->
+        val decision = BackupManager.decideSecurityFlagRestore(
+            wantsEnabled = raw == "true",
+            currentlyEnabled = settings.allowPrivateSubscriptionHosts
+        )
+        settings.allowPrivateSubscriptionHosts = decision.enabled
+        if (decision.blockedEscalation) {
+            val notice = "备份请求允许私网/局域网订阅地址，出于安全考虑已保持关闭，如需使用请在设置中手动开启"
+            securityNotices += notice
+            failures += notice
+        }
     }
     map["blockThirdPartyDns"]?.let { settings.blockThirdPartyDns = it == "true" }
 }
 
-private fun restoreUiAndNodeSettings(settings: SettingsManager, map: Map<String, String>) {
-    map["proxiesViewMode"]?.let { settings.proxiesViewMode = it }
+private fun restoreUiAndNodeSettings(
+    settings: SettingsManager,
+    map: Map<String, String>,
+    securityNotices: MutableList<String>,
+    failures: MutableList<String>
+) {
+    map["proxiesViewMode"]?.let { raw ->
+        BackupManager.sanitizeRestoredEnumSetting("proxiesViewMode", raw)?.let { settings.proxiesViewMode = it }
+    }
     map["visibleShortcuts"]?.let {
         settings.visibleShortcuts = it.split(',').filter { id -> id.isNotBlank() }.toSet()
     }
     map["shortcutOrder"]?.let {
         settings.shortcutOrder = it.split(',').filter { id -> id.isNotBlank() }
     }
-    map["scriptingEnabled"]?.let { settings.scriptingEnabled = it == "true" }
+    restoreScriptingFlag(settings, map, securityNotices, failures)
     map["showGroupIcons"]?.let { settings.showGroupIcons = it == "true" }
     map["nodeColumns"]?.let { value -> value.toIntOrNull()?.let { settings.nodeColumns = it } }
-    map["nodeSortMode"]?.let { settings.nodeSortMode = it }
-    map["logLevel"]?.let { settings.logLevel = it }
+    map["nodeSortMode"]?.let { raw ->
+        BackupManager.sanitizeRestoredEnumSetting("nodeSortMode", raw)?.let { settings.nodeSortMode = it }
+    }
+    map["logLevel"]?.let { raw ->
+        BackupManager.sanitizeRestoredEnumSetting("logLevel", raw)?.let { settings.logLevel = it }
+    }
+    restoreAppearanceAndSelections(settings, map)
+}
+
+private fun restoreScriptingFlag(
+    settings: SettingsManager,
+    map: Map<String, String>,
+    securityNotices: MutableList<String>,
+    failures: MutableList<String>
+) {
+    val raw = map["scriptingEnabled"] ?: return
+    val decision = BackupManager.decideSecurityFlagRestore(
+        wantsEnabled = raw == "true",
+        currentlyEnabled = settings.scriptingEnabled
+    )
+    settings.scriptingEnabled = decision.enabled
+    if (decision.blockedEscalation) {
+        val notice = "备份请求启用脚本覆写开关，出于安全考虑已保持关闭，请在审阅脚本后手动开启"
+        securityNotices += notice
+        failures += notice
+    }
+}
+
+private fun restoreAppearanceAndSelections(settings: SettingsManager, map: Map<String, String>) {
     map["themeMode"]?.let {
         try {
             settings.themeMode = ThemeMode.valueOf(it)
@@ -973,7 +1126,9 @@ private fun restoreUiAndNodeSettings(settings: SettingsManager, map: Map<String,
             // Skip unknown theme enum value
         }
     }
-    map["appLanguage"]?.let { settings.appLanguage = it }
+    map["appLanguage"]?.let { raw ->
+        BackupManager.sanitizeRestoredEnumSetting("appLanguage", raw)?.let { settings.appLanguage = it }
+    }
     map["appFont"]?.let {
         try {
             settings.appFont = AppFont.valueOf(it)

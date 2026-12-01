@@ -1,3 +1,5 @@
+@file:Suppress("InjectDispatcher")
+
 package com.github.mihomo.android.service
 
 import android.annotation.SuppressLint
@@ -20,6 +22,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MihomoTileService : TileService() {
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
@@ -33,7 +36,8 @@ class MihomoTileService : TileService() {
                 .map { it.status }
                 .distinctUntilChanged()
                 .collectLatest { status ->
-                    updateTileState(status)
+                    val lang = readAppLanguageAsync()
+                    updateTileState(status, lang)
                 }
         }
     }
@@ -63,9 +67,14 @@ class MihomoTileService : TileService() {
             }
             VpnState.Status.STOPPED -> {
                 // MihomoVpnService runs in the same process, so STOPPED is authoritative:
-                // clear any stale persisted intent flag without issuing a background startService.
-                if (persistedIntentActive()) {
-                    MihomoVpnService.clearPersistedIntent(this)
+                // clear any stale persisted intent flag off the main thread without issuing a
+                // background startService.
+                val appContext = applicationContext
+                scope.launch(Dispatchers.IO) {
+                    val active = runCatching { SettingsManager(appContext).vpnIntentActive }.getOrDefault(false)
+                    if (active) {
+                        MihomoVpnService.clearPersistedIntent(appContext)
+                    }
                 }
                 unlockAndRun {
                     if (MihomoVpnService.vpnState.value.status == VpnState.Status.STOPPED) {
@@ -77,9 +86,16 @@ class MihomoTileService : TileService() {
                 // The tunnel is already being torn down; a second stop request would only
                 // race the teardown. The subtitle is updated to say so, so the tap is not
                 // silently swallowed.
-                updateTileState(VpnState.Status.STOPPING)
+                scope.launch {
+                    val lang = readAppLanguageAsync()
+                    updateTileState(VpnState.Status.STOPPING, lang)
+                }
             }
         }
+    }
+
+    private suspend fun readAppLanguageAsync(): String = withContext(Dispatchers.IO) {
+        runCatching { SettingsManager(applicationContext).appLanguage }.getOrDefault("auto")
     }
 
     private fun launchTileVpnActivity() {
@@ -108,9 +124,8 @@ class MihomoTileService : TileService() {
         startActivityAndCollapse(intent)
     }
 
-    private fun updateTileState(status: VpnState.Status) {
+    private fun updateTileState(status: VpnState.Status, lang: String) {
         val tile = qsTile ?: return
-        val lang = runCatching { SettingsManager(this).appLanguage }.getOrDefault("auto")
         tile.icon = Icon.createWithResource(this, R.drawable.ic_qs_tile)
         when (status) {
             VpnState.Status.RUNNING -> {
@@ -138,10 +153,6 @@ class MihomoTileService : TileService() {
         }
         tile.updateTile()
     }
-
-    /** True when the persisted intent says the tunnel was previously left active. */
-    private fun persistedIntentActive(): Boolean =
-        runCatching { SettingsManager(this).vpnIntentActive }.getOrDefault(false)
 
     private fun setSubtitle(tile: Tile, subtitle: String) {
         // Tile.setSubtitle only exists from API 29 while minSdk is 26; calling it on 8.x/9 throws.

@@ -229,6 +229,51 @@ class UpdateVerifierTest {
     }
 
     @Test
+    fun `signingLineageMatches supports v3 key rotation for single signer and fails closed otherwise`() {
+        val oldKey = byteArrayOf(1, 2, 3)
+        val rotatedKey = byteArrayOf(4, 5, 6)
+        val rogueKey = byteArrayOf(9, 9, 9)
+
+        // Exact signer match still passes
+        assertTrue(
+            UpdateVerifier.signingLineageMatches(
+                installedSigners = listOf(oldKey),
+                incomingSigners = listOf(oldKey),
+                incomingHistory = listOf(oldKey)
+            )
+        )
+
+        // Single-signer v3 rotation from oldKey -> rotatedKey passes when OS-verified lineage contains both
+        assertTrue(
+            UpdateVerifier.signingLineageMatches(
+                installedSigners = listOf(oldKey),
+                incomingSigners = listOf(rotatedKey),
+                incomingHistory = listOf(oldKey, rotatedKey)
+            )
+        )
+
+        // Unrelated key without oldKey in lineage is rejected
+        assertFalse(
+            UpdateVerifier.signingLineageMatches(
+                installedSigners = listOf(oldKey),
+                incomingSigners = listOf(rogueKey),
+                incomingHistory = listOf(rogueKey)
+            )
+        )
+
+        // Multi-signer APKs cannot bypass exact signer equality via history
+        assertFalse(
+            UpdateVerifier.signingLineageMatches(
+                installedSigners = listOf(oldKey, rotatedKey),
+                incomingSigners = listOf(rotatedKey),
+                incomingHistory = listOf(oldKey, rotatedKey),
+                installedHasMultipleSigners = true,
+                incomingHasMultipleSigners = false
+            )
+        )
+    }
+
+    @Test
     fun `parseSha256Sums strips dot-slash, directory prefixes, and skips dot entries`() {
         val digestUpper = "E3B0C44298FC1C149AFBF4C8996FB92427AE41E4649B934CA495991B7852B855"
         val digestLower = digestUpper.lowercase(java.util.Locale.ROOT)

@@ -1,18 +1,20 @@
 package com.github.mihomo.android.data
 
 import android.content.Context
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ListenableWorker
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.WorkRequest
 import androidx.work.WorkerParameters
 import com.github.mihomo.android.core.ClashCore
 import com.github.mihomo.android.service.MihomoVpnService
 import com.github.mihomo.android.service.VpnState
 import java.io.IOException
-import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import kotlinx.coroutines.CancellationException
@@ -31,7 +33,16 @@ class SubscriptionUpdateWorker(
 ) : CoroutineWorker(context, params) {
 
     override suspend fun doWork(): Result {
-        return runUpdatePass(defaultDependencies(applicationContext))
+        val deps = defaultDependencies(applicationContext)
+        val profiles = deps.loadProfiles()
+        if (!hasAutoUpdateProfiles(profiles)) {
+            runCatching { cancel(applicationContext) }
+            return Result.success()
+        }
+        return runUpdatePass(
+            deps = deps.copy(loadProfiles = { profiles }),
+            runAttemptCount = runAttemptCount
+        )
     }
 
     internal enum class FailureKind {
@@ -56,25 +67,53 @@ class SubscriptionUpdateWorker(
 
     companion object {
         private const val WORK_NAME = "subscription_auto_update"
-        private const val CHECK_INTERVAL_MINUTES = 30L
+        internal const val CHECK_INTERVAL_MINUTES = 15L
+        internal const val MAX_RETRY_ATTEMPTS = 3
         private const val MAX_CAUSE_DEPTH = 8
         private val HTTP_STATUS_REGEX = Regex("""HTTP(?:\s*错误)?\s*[:：]?\s*(\d{3})""")
 
         /** Floor for user-entered auto-update intervals; shared with the profile editor UI. */
         const val MIN_INTERVAL_MINUTES = 15
 
-        /** Idempotent; called from Application.onCreate so scheduling survives reboots. */
+        /** True when at least one profile has auto-update enabled with a non-blank remote URL. */
+        internal fun hasAutoUpdateProfiles(profiles: List<ProfileItem>): Boolean =
+            profiles.any { it.autoUpdate && !it.url.isNullOrBlank() }
+
+        /**
+         * Registers periodic work only when at least one profile has auto-update enabled,
+         * and cancels the unique work otherwise so the process and Go core are not woken up
+         * unnecessarily in the background.
+         */
+        fun syncSchedule(context: Context) {
+            val profiles = ConfigManager.getProfiles(context)
+            if (hasAutoUpdateProfiles(profiles)) {
+                schedule(context)
+            } else {
+                cancel(context)
+            }
+        }
+
+        /** Cancels the periodic subscription auto-update worker. */
+        fun cancel(context: Context) {
+            WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+        }
+
+        /** Idempotent; enqueues or updates the periodic auto-update worker. */
         fun schedule(context: Context) {
             val request = PeriodicWorkRequestBuilder<SubscriptionUpdateWorker>(
                 CHECK_INTERVAL_MINUTES, TimeUnit.MINUTES
             ).setConstraints(
-                androidx.work.Constraints.Builder()
+                Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
                     .build()
+            ).setBackoffCriteria(
+                BackoffPolicy.EXPONENTIAL,
+                WorkRequest.MIN_BACKOFF_MILLIS,
+                TimeUnit.MILLISECONDS
             ).build()
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 request
             )
         }
@@ -98,7 +137,10 @@ class SubscriptionUpdateWorker(
             )
         }
 
-        internal suspend fun runUpdatePass(deps: UpdateDependencies): ListenableWorker.Result {
+        internal suspend fun runUpdatePass(
+            deps: UpdateDependencies,
+            runAttemptCount: Int = 0
+        ): ListenableWorker.Result {
             currentCoroutineContext().ensureActive()
             val now = deps.nowMs()
             val due = deps.loadProfiles().filter { isProfileDue(it, now) }
@@ -129,8 +171,8 @@ class SubscriptionUpdateWorker(
             }
 
             return when {
-                transientFailures > 0 -> ListenableWorker.Result.retry()
-                permanentFailures > 0 -> ListenableWorker.Result.failure()
+                transientFailures > 0 && runAttemptCount < MAX_RETRY_ATTEMPTS -> ListenableWorker.Result.retry()
+                transientFailures > 0 || permanentFailures > 0 -> ListenableWorker.Result.failure()
                 else -> ListenableWorker.Result.success()
             }
         }
@@ -241,14 +283,8 @@ class SubscriptionUpdateWorker(
             return result
         }
 
-        private fun isSsrfBlock(throwable: Throwable): Boolean {
-            if (throwable is SsrfBlockedException) return true
-            if (throwable is UnknownHostException) {
-                val msg = throwable.message.orEmpty()
-                return msg.startsWith("不允许的主机名") || msg.startsWith("解析到不允许的 IP 地址")
-            }
-            return false
-        }
+        private fun isSsrfBlock(throwable: Throwable): Boolean =
+            throwable is SsrfBlockedException || throwable is SsrfBlockedDnsException
 
         private fun classifyNonSsrfThrowable(throwable: Throwable): FailureKind? {
             if (throwable is TimeoutCancellationException || throwable is TimeoutException) {

@@ -285,6 +285,29 @@ class DiagnosticsRedactTest {
         assertEquals(text, DiagnosticsExporter.redact(text))
     }
 
+    @Test
+    fun `short passwords and newly added sensitive fields and proxy schemes are redacted while sentinels stay`() {
+        assertEquals("password: ***", DiagnosticsExporter.redact("password: 123456"))
+        assertEquals("password=***", DiagnosticsExporter.redact("password=pass"))
+        assertEquals("password: null", DiagnosticsExporter.redact("password: null"))
+        assertEquals("password: false", DiagnosticsExporter.redact("password: false"))
+        assertEquals("password: true", DiagnosticsExporter.redact("password: true"))
+        assertEquals("password: empty", DiagnosticsExporter.redact("password: empty"))
+
+        assertEquals("pre-shared-key: ***", DiagnosticsExporter.redact("pre-shared-key: wgPskSecret12"))
+        assertEquals("short-id: ***", DiagnosticsExporter.redact("short-id: 0123abcd"))
+        assertEquals("Cookie: ***", DiagnosticsExporter.redact("Cookie: sid_987654"))
+        assertEquals(
+            """{"pre-shared-key": "***", "short-id": "***", "cookie": "***"}""",
+            DiagnosticsExporter.redact("""{"pre-shared-key": "abc123", "short-id": "a1b2", "cookie": "s=123"}""")
+        )
+
+        assertEquals("wireguard://***example.com:51820?***", DiagnosticsExporter.redact("wireguard://privKey@example.com:51820?publickey=abc"))
+        assertEquals("wg://***", DiagnosticsExporter.redact("wg://opaqueSecretPayload1234"))
+        assertEquals("anytls://***example.com:443", DiagnosticsExporter.redact("anytls://pass123@example.com:443"))
+        assertEquals("snell://***", DiagnosticsExporter.redact("snell://pskValuePayload"))
+    }
+
     // ---- Rule 13: sk- style keys ------------------------------------------------
 
     @Test

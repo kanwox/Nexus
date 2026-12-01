@@ -1,5 +1,7 @@
 package com.github.mihomo.android.data
 
+import com.github.mihomo.android.core.parseIpv4LiteralBytes
+import com.github.mihomo.android.core.parseIpv6LiteralBytes
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -24,6 +26,7 @@ private const val ULA_PREFIX_VALUE = 0xFC
 private const val CGNAT_FIRST_OCTET = 100
 private const val CGNAT_SECOND_MIN = 64
 private const val CGNAT_SECOND_MAX = 127
+private const val RESERVED_CLASS_E_START = 240
 private const val HTTP_MOVED_TEMP = 307
 private const val HTTP_MOVED_PERM = 308
 private const val IPV6_MIN_TRANSLATED_BYTES = 8
@@ -31,18 +34,29 @@ private const val IPV6_MAPPED_BYTE_START = 10
 private const val IPV6_EMBEDDED_OFFSET = 12
 private const val SIX_TO_FOUR_OFFSET = 2
 private const val NAT64_PREFIX_LEN = 4
+private const val IPV6_DISCARD_PREFIX_LEN = 8
 private const val MAX_HOST_LOG_LENGTH = 64
 private const val HEX_PREFIX = "0x"
 
 private val NAT64_PREFIX = intArrayOf(0x00, 0x64, 0xFF, 0x9B)
+private val NAT64_LOCAL_PREFIX = intArrayOf(0x00, 0x64, 0xFF, 0x9B, 0x00, 0x01)
+private val TEREDO_PREFIX = intArrayOf(0x20, 0x01, 0x00, 0x00)
+private val IPV6_DISCARD_PREFIX = intArrayOf(0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
 private val SIX_TO_FOUR_PREFIX = intArrayOf(0x20, 0x02)
 
 /**
- * Thrown when a URL, redirect target, or resolved IP violates the SSRF guard.
+ * Thrown when a URL, redirect target, or host fails the SSRF guard.
  * Subclasses [IllegalStateException] for compatibility with callers and tests, while allowing
  * fallback orchestrators to recognize SSRF blocks and avoid trying fallback paths.
  */
 internal class SsrfBlockedException(message: String) : IllegalStateException(message)
+
+/**
+ * Typed [UnknownHostException] thrown when DNS lookup or host-level DNS SSRF validation blocks
+ * a private/reserved target. Allows callers like [SubscriptionUpdateWorker] to classify DNS-layer
+ * SSRF blocks without matching localized exception messages.
+ */
+internal class SsrfBlockedDnsException(message: String) : UnknownHostException(message)
 
 /**
  * Configures SSRF protection on an [OkHttpClient.Builder]:
@@ -51,11 +65,21 @@ internal class SsrfBlockedException(message: String) : IllegalStateException(mes
  */
 internal fun OkHttpClient.Builder.withSsrfProtection(
     allowPrivateSupplier: () -> Boolean,
-    validateDns: Boolean = true
+    validateDns: Boolean = true,
+    requireHttpsOnly: Boolean = false,
+    allowedHosts: Set<String>? = null,
+    preFlightDnsResolver: ((String) -> List<InetAddress>)? = null
 ): OkHttpClient.Builder {
     followRedirects(false)
     followSslRedirects(false)
-    addInterceptor(createSafeRedirectInterceptor(allowPrivateSupplier))
+    addInterceptor(
+        createSafeRedirectInterceptor(
+            allowPrivateSupplier = allowPrivateSupplier,
+            requireHttpsOnly = requireHttpsOnly,
+            allowedHosts = allowedHosts,
+            preFlightDnsResolver = preFlightDnsResolver
+        )
+    )
     if (validateDns) {
         dns(createSafeDns(allowPrivateSupplier))
     }
@@ -66,10 +90,22 @@ internal fun OkHttpClient.Builder.withSsrfProtection(
  * Interceptor that validates the initial request and every HTTP redirect hop against SSRF rules
  * before the next network call is made.
  */
-internal fun createSafeRedirectInterceptor(allowPrivateSupplier: () -> Boolean): Interceptor {
+internal fun createSafeRedirectInterceptor(
+    allowPrivateSupplier: () -> Boolean,
+    requireHttpsOnly: Boolean = false,
+    allowedHosts: Set<String>? = null,
+    preFlightDnsResolver: ((String) -> List<InetAddress>)? = null
+): Interceptor {
+    val normalizedAllowedHosts = allowedHosts?.mapTo(HashSet()) { it.trim().lowercase(Locale.ROOT) }
     return Interceptor { chain ->
         var currentRequest = chain.request()
-        requireSecureRemoteUrl(currentRequest.url.toString(), allowPrivateSupplier())
+        validateRequestTarget(
+            url = currentRequest.url,
+            allowPrivate = allowPrivateSupplier(),
+            requireHttpsOnly = requireHttpsOnly,
+            normalizedAllowedHosts = normalizedAllowedHosts,
+            preFlightDnsResolver = preFlightDnsResolver
+        )
         var response = chain.proceed(currentRequest)
         var redirectCount = 0
         while (response.isRedirect) {
@@ -81,6 +117,9 @@ internal fun createSafeRedirectInterceptor(allowPrivateSupplier: () -> Boolean):
                 baseUrl = currentRequest.url,
                 location = location,
                 allowPrivate = allowPrivate,
+                requireHttpsOnly = requireHttpsOnly,
+                normalizedAllowedHosts = normalizedAllowedHosts,
+                preFlightDnsResolver = preFlightDnsResolver,
                 responseToClose = response
             )
             redirectCount++
@@ -94,19 +133,52 @@ internal fun createSafeRedirectInterceptor(allowPrivateSupplier: () -> Boolean):
     }
 }
 
+private fun validateRequestTarget(
+    url: HttpUrl,
+    allowPrivate: Boolean,
+    requireHttpsOnly: Boolean,
+    normalizedAllowedHosts: Set<String>?,
+    preFlightDnsResolver: ((String) -> List<InetAddress>)?
+) {
+    requireSecureRemoteUrl(url.toString(), allowPrivate, requireHttpsOnly)
+    val cleanHost = url.host.trimEnd('.').lowercase(Locale.ROOT)
+    if (normalizedAllowedHosts != null && cleanHost !in normalizedAllowedHosts) {
+        blockSsrf("不允许的主机名：${redactHost(cleanHost)}")
+    }
+    if (preFlightDnsResolver != null && normalizedAllowedHosts == null && parseLiteralAddress(cleanHost) == null) {
+        val resolved = try {
+            preFlightDnsResolver(cleanHost)
+        } catch (_: UnknownHostException) {
+            null
+        }
+        if (!resolved.isNullOrEmpty()) {
+            validateResolvedAddresses(cleanHost, resolved, allowPrivate)
+        }
+    }
+}
+
 private fun resolveValidatedRedirectUrl(
     baseUrl: HttpUrl,
     location: String,
     allowPrivate: Boolean,
+    requireHttpsOnly: Boolean,
+    normalizedAllowedHosts: Set<String>?,
+    preFlightDnsResolver: ((String) -> List<InetAddress>)?,
     responseToClose: Response
 ): HttpUrl {
     responseToClose.close()
     if (location.contains("://")) {
-        requireSecureRemoteUrl(location, allowPrivate)
+        requireSecureRemoteUrl(location, allowPrivate, requireHttpsOnly)
     }
     val resolved = baseUrl.resolve(location)
         ?: blockSsrf("不支持或无效的重定向地址：${redactUrl(location)}")
-    requireSecureRemoteUrl(resolved.toString(), allowPrivate)
+    validateRequestTarget(
+        url = resolved,
+        allowPrivate = allowPrivate,
+        requireHttpsOnly = requireHttpsOnly,
+        normalizedAllowedHosts = normalizedAllowedHosts,
+        preFlightDnsResolver = preFlightDnsResolver
+    )
     return resolved
 }
 
@@ -142,7 +214,7 @@ internal fun createSafeDns(allowPrivateSupplier: () -> Boolean): Dns {
     return Dns { hostname ->
         val allowPrivate = allowPrivateSupplier()
         if (!allowPrivate && isPrivateNetworkHost(hostname)) {
-            throw UnknownHostException("不允许的主机名：${redactHost(hostname)}")
+            throw SsrfBlockedDnsException("不允许的主机名：${redactHost(hostname)}")
         }
         val resolved = Dns.SYSTEM.lookup(hostname)
         validateResolvedAddresses(hostname, resolved, allowPrivate)
@@ -161,18 +233,18 @@ internal fun validateResolvedAddresses(
     val hasBlocked = addresses.any { address ->
         val embedded = extractEmbeddedIpv4(address)
         isDisallowedAddress(address, allowPrivateHosts) ||
-            (embedded != null && isDisallowedEmbeddedIpv4(embedded))
+            (embedded != null && isDisallowedEmbeddedIpv4(embedded, allowPrivateHosts))
     }
     if (hasBlocked) {
-        throw UnknownHostException("解析到不允许的 IP 地址：${redactHost(hostname)}")
+        throw SsrfBlockedDnsException("解析到不允许的 IP 地址：${redactHost(hostname)}")
     }
 }
 
 private fun isDisallowedAddress(address: InetAddress, allowPrivateHosts: Boolean): Boolean =
     isAlwaysBlockedAddress(address) || (!allowPrivateHosts && isPrivateAddress(address))
 
-private fun isDisallowedEmbeddedIpv4(embedded: Inet4Address): Boolean =
-    isAlwaysBlockedAddress(embedded) || isPrivateAddress(embedded)
+private fun isDisallowedEmbeddedIpv4(embedded: Inet4Address, allowPrivateHosts: Boolean): Boolean =
+    isAlwaysBlockedAddress(embedded) || (!allowPrivateHosts && isPrivateAddress(embedded))
 
 /**
  * Validates that [url] is an `http`/`https` URL and does not target a link-local, unspecified,
@@ -220,9 +292,9 @@ private fun validateParsedHost(
     val embedded = literal?.let { extractEmbeddedIpv4(it) }
     val mappedIpv4FromIpv6 = rawHost.contains(':') && isStandardIpv4Literal(cleanHost)
     val blockedDirect = literal != null && isDisallowedAddress(literal, allowPrivateHosts)
-    val blockedEmbedded = embedded != null && isDisallowedEmbeddedIpv4(embedded)
+    val blockedEmbedded = embedded != null && isDisallowedEmbeddedIpv4(embedded, allowPrivateHosts)
     val blockedMapped = mappedIpv4FromIpv6 && literal != null &&
-        (isAlwaysBlockedAddress(literal) || isPrivateAddress(literal))
+        isDisallowedAddress(literal, allowPrivateHosts)
     val blockedNamedPrivate = !allowPrivateHosts && isPrivateNetworkHost(cleanHost)
     val blockedLiteral = blockedDirect || blockedEmbedded
     val blockedTransition = blockedMapped || blockedNamedPrivate
@@ -270,7 +342,7 @@ private fun isLiteralPrivate(cleanHost: String): Boolean {
     val embedded = extractEmbeddedIpv4(address)
     return isAlwaysBlockedAddress(address) ||
         isPrivateAddress(address) ||
-        (embedded != null && isDisallowedEmbeddedIpv4(embedded))
+        (embedded != null && isDisallowedEmbeddedIpv4(embedded, allowPrivateHosts = false))
 }
 
 /** Strips credentials, query string and fragment so subscription tokens never reach logcat. */
@@ -312,11 +384,31 @@ private fun redactHost(host: String): String {
 private fun isAlwaysBlockedAddress(address: InetAddress): Boolean {
     val basic = address.isAnyLocalAddress || address.isLinkLocalAddress || address.isMulticastAddress
     if (basic) return true
-    val v4 = address as? Inet4Address ?: return false
-    val bytes = v4.address
-    val first = bytes[0].toInt() and BYTE_MASK
-    // Block 0.0.0.0/8 ("this host on this network") and 255.255.255.255 (broadcast).
-    return first == 0 || bytes.all { (it.toInt() and BYTE_MASK) == BYTE_MASK }
+    return when (address) {
+        is Inet4Address -> isAlwaysBlockedIpv4(address.address)
+        is Inet6Address -> isAlwaysBlockedIpv6(address.address)
+        else -> false
+    }
+}
+
+private fun isAlwaysBlockedIpv4(bytes: ByteArray): Boolean {
+    if (bytes.size != IPV4_OCTET_COUNT) return true
+    val b0 = bytes[0].toInt() and BYTE_MASK
+    val b1 = bytes[1].toInt() and BYTE_MASK
+    val b2 = bytes[2].toInt() and BYTE_MASK
+    val isCurrentNetworkOrReserved = b0 == 0 || b0 >= RESERVED_CLASS_E_START
+    val isBenchmarking = b0 == 198 && (b1 == 18 || b1 == 19)
+    val isIetfOrTestNet1 = b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2)
+    val isTestNet2Or3 = (b0 == 198 && b1 == 51 && b2 == 100) || (b0 == 203 && b1 == 0 && b2 == 113)
+    return isCurrentNetworkOrReserved || isBenchmarking || isIetfOrTestNet1 || isTestNet2Or3
+}
+
+private fun isAlwaysBlockedIpv6(bytes: ByteArray): Boolean {
+    if (bytes.size != IPV6_BYTE_LENGTH) return true
+    val isTeredo = hasPrefixBytes(bytes, TEREDO_PREFIX)
+    val isLocalNat64 = hasPrefixBytes(bytes, NAT64_LOCAL_PREFIX)
+    val isDiscard = bytes.size >= IPV6_DISCARD_PREFIX_LEN && hasPrefixBytes(bytes, IPV6_DISCARD_PREFIX)
+    return isTeredo || isLocalNat64 || isDiscard
 }
 
 private fun isPrivateAddress(address: InetAddress): Boolean {
@@ -376,16 +468,17 @@ private fun isLoopbackOrUnspecifiedTail(bytes: ByteArray): Boolean =
         (bytes[IPV6_BYTE_LENGTH - 1].toInt() and BYTE_MASK) <= 1
 
 /**
- * Parses an IP literal without ever triggering a DNS lookup.
+ * Parses an IP literal from raw bytes without ever triggering a DNS lookup.
  */
-private fun parseLiteralAddress(raw: String): InetAddress? {
+internal fun parseLiteralAddress(raw: String): InetAddress? {
     val host = raw.trim().trim('[', ']').trimEnd('.').substringBefore('%')
     if (host.isEmpty()) return null
-    return when {
-        isStandardIpv4Literal(host) -> runCatching { InetAddress.getByName(host) }.getOrNull()
-        host.contains(':') -> runCatching { InetAddress.getByName(host) }.getOrNull()
+    val rawBytes = when {
+        isStandardIpv4Literal(host) -> parseIpv4LiteralBytes(host)
+        host.contains(':') -> parseIpv6LiteralBytes(host)
         else -> null
-    }
+    } ?: return null
+    return runCatching { InetAddress.getByAddress(rawBytes) }.getOrNull()
 }
 
 private fun isStandardIpv4Literal(host: String): Boolean {

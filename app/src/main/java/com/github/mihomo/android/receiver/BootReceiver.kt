@@ -10,9 +10,12 @@ import com.github.mihomo.android.data.SettingsManager
 import com.github.mihomo.android.service.MihomoVpnService
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -39,26 +42,39 @@ class BootReceiver : BroadcastReceiver() {
             }
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-        val watchdog = scope.launch {
-            delay(BROADCAST_TIMEOUT_MS.milliseconds)
-            if (finished.compareAndSet(false, true)) {
-                Log.w(TAG, "Timed out handling broadcast action: $action")
-                runCatching { pendingResult.finish() }
-            }
-        }
-        scope.launch {
+        lateinit var watchdog: kotlinx.coroutines.Job
+        val workJob = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                handleBroadcast(appContext, action)
+                handleBroadcast(appContext, action, isTimedOut = { finished.get() })
+            } catch (ce: CancellationException) {
+                Log.w(TAG, "Cancelled broadcast handling due to timeout: $action")
+                throw ce
             } catch (t: Throwable) {
                 Log.e(TAG, "Error handling broadcast action: $action", t)
             } finally {
                 watchdog.cancel()
                 finishOnce()
+                scope.cancel()
             }
         }
+        watchdog = scope.launch {
+            delay(BROADCAST_TIMEOUT_MS.milliseconds)
+            if (finished.compareAndSet(false, true)) {
+                Log.w(TAG, "Timed out handling broadcast action: $action; cancelling worker before closing exemption")
+                workJob.cancel()
+                runCatching { pendingResult.finish() }
+                scope.cancel()
+            }
+        }
+        workJob.start()
     }
 
-    private fun handleBroadcast(context: Context, action: String) {
+    private fun handleBroadcast(
+        context: Context,
+        action: String,
+        isTimedOut: () -> Boolean
+    ) {
+        if (isTimedOut()) return
         val settingsManager = SettingsManager(context)
 
         if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
@@ -70,13 +86,13 @@ class BootReceiver : BroadcastReceiver() {
                 return
             }
             Log.i(TAG, "App updated while the tunnel was running; restarting it")
-            startVpnService(context)
+            startVpnService(context, isTimedOut)
             return
         }
 
         if (action == Intent.ACTION_BOOT_COMPLETED) {
             if (settingsManager.bootOnStartup) {
-                startVpnService(context)
+                startVpnService(context, isTimedOut)
             } else {
                 MihomoVpnService.clearPersistedIntent(context)
                 Log.i(TAG, "Boot on startup is disabled, ignoring")
@@ -84,7 +100,11 @@ class BootReceiver : BroadcastReceiver() {
         }
     }
 
-    private fun startVpnService(context: Context) {
+    private fun startVpnService(context: Context, isTimedOut: () -> Boolean) {
+        if (isTimedOut()) {
+            Log.w(TAG, "Skipping VPN start because broadcast timeout elapsed")
+            return
+        }
         if (VpnService.prepare(context) != null) {
             Log.w(TAG, "VPN permission not prepared; clearing persisted intent and skipping boot start")
             MihomoVpnService.clearPersistedIntent(context)
@@ -94,6 +114,10 @@ class BootReceiver : BroadcastReceiver() {
         if (profiles.isEmpty()) {
             Log.w(TAG, "No profiles available; clearing persisted intent and skipping boot start")
             MihomoVpnService.clearPersistedIntent(context)
+            return
+        }
+        if (isTimedOut()) {
+            Log.w(TAG, "Skipping VPN start because broadcast exemption window closed during profile lookup")
             return
         }
         Log.i(TAG, "Boot/update auto-start preconditions met, launching MihomoVpnService")

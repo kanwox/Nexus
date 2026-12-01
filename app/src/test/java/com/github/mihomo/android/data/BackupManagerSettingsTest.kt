@@ -1,6 +1,8 @@
 package com.github.mihomo.android.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -45,5 +47,49 @@ class BackupManagerSettingsTest {
             "appLanguage", "appFont"
         )
         assertEquals(restoredByRestore, BackupManager.SETTINGS_SNAPSHOT_KEYS.toSet())
+    }
+
+    @Test
+    fun `sanitizeRestoredEnumSetting validates and normalizes enum allowlists`() {
+        assertEquals("rule", BackupManager.sanitizeRestoredEnumSetting("tunnelMode", "RULE"))
+        assertEquals("global", BackupManager.sanitizeRestoredEnumSetting("tunnelMode", "global"))
+        assertEquals("direct", BackupManager.sanitizeRestoredEnumSetting("tunnelMode", "Direct"))
+        assertNull(BackupManager.sanitizeRestoredEnumSetting("tunnelMode", "evil\nallow-lan: true"))
+
+        assertEquals("mips", BackupManager.sanitizeRestoredEnumSetting("tunStack", "MIPS"))
+        assertEquals("gvisor", BackupManager.sanitizeRestoredEnumSetting("tunStack", "gVisor"))
+        assertNull(BackupManager.sanitizeRestoredEnumSetting("tunStack", "invalid"))
+
+        assertEquals("warning", BackupManager.sanitizeRestoredEnumSetting("logLevel", "WARNING"))
+        assertEquals("silent", BackupManager.sanitizeRestoredEnumSetting("logLevel", "silent"))
+        assertNull(BackupManager.sanitizeRestoredEnumSetting("logLevel", "trace"))
+
+        assertEquals("TABS", BackupManager.sanitizeRestoredEnumSetting("proxiesViewMode", "tabs"))
+        assertEquals("LIST", BackupManager.sanitizeRestoredEnumSetting("proxiesViewMode", "LIST"))
+        assertNull(BackupManager.sanitizeRestoredEnumSetting("proxiesViewMode", "GRID"))
+
+        assertEquals("DELAY", BackupManager.sanitizeRestoredEnumSetting("nodeSortMode", "delay"))
+        assertEquals("NAME", BackupManager.sanitizeRestoredEnumSetting("nodeSortMode", "NAME"))
+        assertNull(BackupManager.sanitizeRestoredEnumSetting("nodeSortMode", "RANDOM"))
+
+        assertEquals("SYSTEM", BackupManager.sanitizeRestoredEnumSetting("appLanguage", "system"))
+        assertEquals("zh", BackupManager.sanitizeRestoredEnumSetting("appLanguage", "ZH"))
+        assertEquals("ru", BackupManager.sanitizeRestoredEnumSetting("appLanguage", "ru"))
+        assertNull(BackupManager.sanitizeRestoredEnumSetting("appLanguage", "fr"))
+    }
+
+    @Test
+    fun `decideSecurityFlagRestore blocks silent escalation from untrusted backup`() {
+        val blocked = BackupManager.decideSecurityFlagRestore(wantsEnabled = true, currentlyEnabled = false)
+        assertFalse(blocked.enabled)
+        assertTrue(blocked.blockedEscalation)
+
+        val preserved = BackupManager.decideSecurityFlagRestore(wantsEnabled = true, currentlyEnabled = true)
+        assertTrue(preserved.enabled)
+        assertFalse(preserved.blockedEscalation)
+
+        val disabled = BackupManager.decideSecurityFlagRestore(wantsEnabled = false, currentlyEnabled = true)
+        assertFalse(disabled.enabled)
+        assertFalse(disabled.blockedEscalation)
     }
 }

@@ -6,7 +6,10 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.IpPrefix
+import android.net.Network
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.service.quicksettings.TileService
@@ -18,11 +21,13 @@ import com.github.mihomo.android.core.TunConfig
 import com.github.mihomo.android.core.resolveConnectionOwnerUid
 import com.github.mihomo.android.data.ConfigManager
 import com.github.mihomo.android.data.LogRepository
+import com.github.mihomo.android.data.MihomoApi
 import com.github.mihomo.android.data.PerAppProxyMode
 import com.github.mihomo.android.data.ProfileItem
 import com.github.mihomo.android.data.RequestRepository
 import com.github.mihomo.android.data.SettingsManager
 import com.github.mihomo.android.i18n.AppStrings
+import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.milliseconds
@@ -81,8 +86,42 @@ private fun applyCoreSuspendedSafely(suspended: Boolean) {
     runCatching { ClashCore.setSuspended(suspended) }
 }
 
-private fun notifyNetworkChangedSafely(context: Context) {
-    runCatching { ClashCore.notifyNetworkChanged(context) }
+private fun notifyNetworkChangedSafely(context: Context, force: Boolean = false) {
+    runCatching { ClashCore.notifyNetworkChanged(context, force = force) }
+}
+
+private fun applyUnderlyingNetworksSafely(service: VpnService, primaryPhysical: Network?) {
+    runCatching {
+        val networks = if (primaryPhysical != null) arrayOf(primaryPhysical) else emptyArray()
+        service.setUnderlyingNetworks(networks)
+    }.onFailure { error ->
+        Log.w(SERVICE_TAG, "setUnderlyingNetworks failed", error)
+    }
+}
+
+private fun readSystemVpnMode(service: VpnService): Pair<Boolean, Boolean> {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false to false
+    val alwaysOn = runCatching { service.isAlwaysOn }.getOrDefault(false)
+    val lockdown = runCatching { service.isLockdownEnabled }.getOrDefault(false)
+    return alwaysOn to lockdown
+}
+
+private fun excludeMulticastAndBroadcastRoutes(builder: VpnService.Builder, ipv6TunActive: Boolean) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+    val prefixes = buildList {
+        add("224.0.0.0" to 4)
+        add("255.255.255.255" to 32)
+        if (ipv6TunActive) {
+            add("ff00::" to 8)
+        }
+    }
+    for ((address, prefixLength) in prefixes) {
+        runCatching {
+            builder.excludeRoute(IpPrefix(InetAddress.getByName(address), prefixLength))
+        }.onFailure { error ->
+            Log.w(SERVICE_TAG, "excludeRoute($address/$prefixLength) failed", error)
+        }
+    }
 }
 
 private fun requestTileRefreshSafely(context: Context) {
@@ -161,6 +200,10 @@ private fun configureVpnBuilder(
         addRoute("0.0.0.0", 0)
         addDnsServer(TunConfig.IPV4_PORTAL)
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching { setMetered(false) }
+                .onFailure { Log.w(SERVICE_TAG, "setMetered(false) failed", it) }
+        }
         if (settings.allowBypassEnabled) {
             runCatching { allowBypass() }
                 .onFailure { Log.w(SERVICE_TAG, "allowBypass failed", it) }
@@ -175,6 +218,7 @@ private fun configureVpnBuilder(
                 Log.w(SERVICE_TAG, "IPv6 TUN setup failed; running the tunnel IPv4-only", it)
             }
         }
+        excludeMulticastAndBroadcastRoutes(this, ipv6TunActive)
         configurePerAppRouting(this, service.packageName, settings, appLanguage)
     }
     return builder to ipv6TunActive
@@ -265,7 +309,6 @@ private fun startNativeTunOrCloseFd(
 
 private fun spawnVpnDestroyTeardownThread(
     jobsToJoin: List<Job?>,
-    isOwnerProvider: () -> Boolean,
     onPerformTeardown: () -> Unit,
     onFinallyComplete: () -> Unit,
 ) {
@@ -278,9 +321,7 @@ private fun spawnVpnDestroyTeardownThread(
                     }
                 } ?: Log.w(SERVICE_TAG, "Timed out joining VPN worker jobs during onDestroy")
             }
-            if (isOwnerProvider()) {
-                applyCoreSuspendedSafely(false)
-            }
+            applyCoreSuspendedSafely(false)
             onPerformTeardown()
         } finally {
             onFinallyComplete()
@@ -411,6 +452,9 @@ class MihomoVpnService : VpnService() {
 
     @Volatile private var vpnInterface: ParcelFileDescriptor? = null
     @Volatile private var tunNeedsStop: Boolean = false
+    @Volatile private var pollingActive: Boolean = false
+    @Volatile private var lastAppliedUnderlyingNetwork: Network? = null
+    @Volatile private var underlyingNetworkApplied: Boolean = false
     @Volatile private var isDestroying: Boolean = false
     @Volatile private var teardownStarted = false
     @Volatile private var teardownDone = CompletableDeferred(Unit)
@@ -474,6 +518,7 @@ class MihomoVpnService : VpnService() {
         synchronized(instanceLock) { activeInstanceId == instanceId }
 
     private fun updateStateAndNotifyTile(state: VpnState) {
+        if (!isOwnedByThisInstance()) return
         val statusChanged = _vpnState.value.status != state.status
         _vpnState.value = state
         if (statusChanged) {
@@ -522,7 +567,18 @@ class MihomoVpnService : VpnService() {
             for (ignored in networkChangeChannel) {
                 delay(NETWORK_NOTIFY_DEBOUNCE_MS.milliseconds)
                 if (_vpnState.value.status == VpnState.Status.RUNNING) {
-                    notifyNetworkChangedSafely(this@MihomoVpnService)
+                    val primary = systemMonitors.currentPrimaryPhysicalNetwork()
+                    applyUnderlyingNetworksSafely(this@MihomoVpnService, primary)
+                    val switched = !underlyingNetworkApplied || primary != lastAppliedUnderlyingNetwork
+                    lastAppliedUnderlyingNetwork = primary
+                    underlyingNetworkApplied = true
+                    notifyNetworkChangedSafely(this@MihomoVpnService, force = switched)
+                    if (switched) {
+                        serviceScope.launch {
+                            runCatching { MihomoApi.closeAllConnections() }
+                                .onFailure { Log.w(SERVICE_TAG, "Failed to close stale connections after switch", it) }
+                        }
+                    }
                 }
             }
         }
@@ -687,15 +743,36 @@ class MihomoVpnService : VpnService() {
         }
 
         SettingsManager(this).vpnIntentActive = true
+        val (alwaysOn, lockdown) = readSystemVpnMode(this)
+        val primaryPhysical = systemMonitors.currentPrimaryPhysicalNetwork()
+        lastAppliedUnderlyingNetwork = primaryPhysical
+        underlyingNetworkApplied = true
+        applyUnderlyingNetworksSafely(this, primaryPhysical)
         updateStateAndNotifyTile(
             _vpnState.value.copy(
                 status = VpnState.Status.RUNNING,
                 coreVersion = cmd.coreVersion,
                 error = null,
-                startedAtMs = System.currentTimeMillis()
+                startedAtMs = System.currentTimeMillis(),
+                isAlwaysOn = alwaysOn,
+                isLockdownEnabled = lockdown
             )
         )
+        if (lockdown) {
+            Log.w(
+                SERVICE_TAG,
+                "Always-on VPN lockdown mode is active: host app is excluded from TUN and allowBypass is ignored, " +
+                    "so direct subscription/update requests may be blocked by the OS."
+            )
+            LogRepository.addLog(
+                "warning",
+                "检测到系统「阻止未经 VPN 的连接（锁定模式）」已开启：宿主应用直连与 allowBypass 将被系统拦截，请优先通过本地代理更新订阅与资源"
+            )
+        }
 
+        synchronized(tunStateLock) {
+            pollingActive = true
+        }
         RequestRepository.startPolling(
             scope = serviceScope,
             context = this@MihomoVpnService,
@@ -829,8 +906,17 @@ class MihomoVpnService : VpnService() {
             return
         }
         startNativeTunOrCloseFd(this@MihomoVpnService, fd, ipv6TunActive, settings)
-        synchronized(tunStateLock) {
-            tunNeedsStop = true
+        val stopLateTun = synchronized(tunStateLock) {
+            if (isDestroying || teardownStarted) {
+                true
+            } else {
+                tunNeedsStop = true
+                false
+            }
+        }
+        if (stopLateTun) {
+            runCatching { ClashCore.stopTun() }
+                .onFailure { Log.w(SERVICE_TAG, "Error stopping late-started TUN during teardown", it) }
         }
     }
 
@@ -847,8 +933,12 @@ class MihomoVpnService : VpnService() {
         if (!owns) return false
         val done = teardownDone
         try {
-            val isOwner = isOwnedByThisInstance()
-            if (isOwner) {
+            val shouldStopPolling = synchronized(tunStateLock) {
+                val active = pollingActive
+                pollingActive = false
+                active
+            }
+            if (shouldStopPolling || isOwnedByThisInstance()) {
                 RequestRepository.stopPolling()
             }
             val shouldStopTun = synchronized(tunStateLock) {
@@ -856,9 +946,11 @@ class MihomoVpnService : VpnService() {
                 tunNeedsStop = false
                 active
             }
-            if (shouldStopTun && isOwner) {
+            if (shouldStopTun) {
                 ClashCore.stopTun()
             }
+            lastAppliedUnderlyingNetwork = null
+            underlyingNetworkApplied = false
             val pfd = synchronized(tunStateLock) {
                 val current = vpnInterface
                 vpnInterface = null
@@ -912,7 +1004,6 @@ class MihomoVpnService : VpnService() {
 
         spawnVpnDestroyTeardownThread(
             jobsToJoin = jobsToJoin,
-            isOwnerProvider = ::isOwnedByThisInstance,
             onPerformTeardown = ::performTeardown,
             onFinallyComplete = {
                 destroyDone.complete(Unit)
@@ -936,6 +1027,5 @@ class MihomoVpnService : VpnService() {
         val seq = commandSeq.incrementAndGet()
         latestStopSeq.set(seq)
         commandChannel.trySend(ServiceCommand.Stop(startId = null, seq = seq, clearPersistedIntent = true))
-        super.onRevoke()
     }
 }

@@ -3,6 +3,7 @@ package com.github.mihomo.android
 import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.os.Build
+import android.os.StrictMode
 import android.util.Log
 import com.github.kr328.clash.common.Global
 import com.github.mihomo.android.core.ClashCore
@@ -56,15 +57,22 @@ class MihomoApplication : Application() {
             return (instance.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
         }
 
-        /** Redacts URLs, queries, and credentials before persisting a crash report to disk. */
-        internal fun redactCrashReport(raw: String): String {
+        /**
+         * Redacts URLs, queries, and credentials before persisting a crash report to disk.
+         * Fails closed by returning `null` if both primary and fallback redactors throw.
+         */
+        internal fun redactCrashReportOrNull(raw: String): String? {
             return runCatching {
                 DiagnosticsExporter.redact(raw)
-            }.getOrElse {
+            }.recoverCatching {
                 raw.replace(FALLBACK_USERINFO_REGEX, "\$1***")
                     .replace(FALLBACK_URL_QUERY_REGEX, "\$1?***")
-            }
+            }.getOrNull()
         }
+
+        /** Backwards-compatible wrapper that never returns unredacted text. */
+        internal fun redactCrashReport(raw: String): String =
+            redactCrashReportOrNull(raw) ?: "<crash report omitted: redaction failed>"
     }
 
     @Suppress("InjectDispatcher")
@@ -72,17 +80,43 @@ class MihomoApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
-        installCrashLogger()
         instance = this
+        enableDebugStrictModeIfNeeded()
+        installCrashLogger()
         Global.init(this)
         Log.i(TAG, "Application initialized with Global context")
 
-        // Background subscription auto-update checks (WorkManager persists across reboots).
-        runCatching { SubscriptionUpdateWorker.schedule(this) }
-            .onFailure { Log.w(TAG, "Failed to schedule subscription auto-update", it) }
-
+        // Sync background subscription auto-update schedule off the main thread to avoid disk I/O
+        // during cold startup and only keep periodic work registered when auto-update is enabled.
+        syncSubscriptionScheduleAsync()
         migrateLegacyScriptScopesAsync()
         initNativeCoreAsync()
+    }
+
+    private fun enableDebugStrictModeIfNeeded() {
+        if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
+        StrictMode.setThreadPolicy(
+            StrictMode.ThreadPolicy.Builder()
+                .detectDiskReads()
+                .detectDiskWrites()
+                .detectNetwork()
+                .penaltyLog()
+                .build()
+        )
+        StrictMode.setVmPolicy(
+            StrictMode.VmPolicy.Builder()
+                .detectLeakedClosableObjects()
+                .detectActivityLeaks()
+                .penaltyLog()
+                .build()
+        )
+    }
+
+    private fun syncSubscriptionScheduleAsync() {
+        applicationScope.launch {
+            runCatching { SubscriptionUpdateWorker.syncSchedule(this@MihomoApplication) }
+                .onFailure { Log.w(TAG, "Failed to sync subscription auto-update schedule", it) }
+        }
     }
 
     private fun migrateLegacyScriptScopesAsync() {
@@ -117,7 +151,7 @@ class MihomoApplication : Application() {
         }
     }
 
-    /** Writes the last uncaught exception to last_crash.txt (redacted) so crashes can be diagnosed. */
+    /** Writes the last uncaught exception to last_crash.txt (fail-closed redacted) so crashes can be diagnosed. */
     private fun installCrashLogger() {
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
@@ -126,10 +160,14 @@ class MihomoApplication : Application() {
                 val stackTrace = runCatching { Log.getStackTraceString(throwable) }
                     .getOrElse { "${throwable::class.java.name}: ${throwable.message}" }
                 val rawText = "time: $stamp\nthread: ${thread.name}\n\n$stackTrace"
-                val safeText = runCatching { redactCrashReport(rawText) }
-                    .getOrElse { rawText.take(4096) }
+                val safeText = redactCrashReportOrNull(rawText)
+                    ?: "time: $stamp\nthread: ${thread.name}\n\n<redaction failed: ${throwable::class.java.name}>"
                 runCatching { File(filesDir, CRASH_FILE_NAME).writeText(safeText) }
-                Log.e(TAG, "Uncaught exception", throwable)
+                if (isDebuggable()) {
+                    Log.e(TAG, "Uncaught exception", throwable)
+                } else {
+                    Log.e(TAG, "Uncaught exception: ${throwable::class.java.name}")
+                }
             }
             if (previous != null) {
                 previous.uncaughtException(thread, throwable)
