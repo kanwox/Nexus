@@ -4,4 +4,14 @@
          scripts, and LAN proxy targets. Subscriptions usually carry the user's token,
          so the UI should still steer users toward HTTPS endpoints. -->
     <base-config cleartextTrafficPermitted="true" tools:ignore="InsecureBaseConfiguration" />
+
+    <!-- Enforce transport-layer HTTPS for app update and Geo database distribution hosts. -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="false">api.github.com</domain>
+        <domain includeSubdomains="false">github.com</domain>
+        <domain includeSubdomains="false">objects.githubusercontent.com</domain>
+        <domain includeSubdomains="false">release-assets.githubusercontent.com</domain>
+        <domain includeSubdomains="false">testingcf.jsdelivr.net</domain>
+        <domain includeSubdomains="false">cdn.jsdelivr.net</domain>
+    </domain-config>
 </network-security-config>

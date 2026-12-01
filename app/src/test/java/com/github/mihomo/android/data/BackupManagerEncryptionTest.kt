@@ -55,12 +55,24 @@ class BackupManagerEncryptionTest {
             String(encryptedBytes.copyOfRange(0, magicLen), Charsets.UTF_8)
         )
         val recordedIterations = ByteBuffer.wrap(encryptedBytes, magicLen, 4).int
-        assertEquals(210_000, recordedIterations)
+        assertEquals(600_000, recordedIterations)
         assertEquals(BackupManager.PBKDF2_ITERATIONS, recordedIterations)
 
         // Decrypt with correct password
         val restoredText = BackupManager.decrypt(encryptedBytes, password)
         assertEquals(originalText, restoredText)
+    }
+
+    @Test
+    fun `test previous v2 210000 iteration backup remains decryptable`() {
+        val originalText = """{"version":1,"profiles":[{"name":"PrevV2","content":"proxies: []"}]}"""
+        val password = "PreviousV2Password#210k"
+        val prevV2 = BackupManager.encrypt(
+            plainBytes = originalText.toByteArray(Charsets.UTF_8),
+            password = password,
+            iterations = 210_000
+        )
+        assertEquals(originalText, BackupManager.decrypt(prevV2, password))
     }
 
     @Test
@@ -148,7 +160,7 @@ class BackupManagerEncryptionTest {
         assertNotNull(runCatching { BackupManager.decrypt(zeroIter, "password123") }.exceptionOrNull())
 
         val excessiveIter = encryptedBytes.clone()
-        ByteBuffer.wrap(excessiveIter, magicLen, 4).putInt(50_000_000)
+        ByteBuffer.wrap(excessiveIter, magicLen, 4).putInt(2_000_000)
         assertNotNull(runCatching { BackupManager.decrypt(excessiveIter, "password123") }.exceptionOrNull())
     }
 

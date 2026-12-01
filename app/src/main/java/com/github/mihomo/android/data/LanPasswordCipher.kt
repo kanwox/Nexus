@@ -45,6 +45,24 @@ internal interface LanPasswordCipher {
         fun defaultFor(prefs: SharedPreferences): LanPasswordCipher =
             KeystoreFirstCipher(prefs)
 
+        internal fun invalidateCachedKeystoreKey() {
+            synchronized(keystoreLock) {
+                cachedKeystoreKey = null
+            }
+        }
+
+        internal fun keystoreForTest(
+            prefs: SharedPreferences,
+            keyLoader: () -> SecretKey?,
+            generateIvManually: Boolean = true
+        ): LanPasswordCipher = KeystoreFirstCipher(
+            prefs = prefs,
+            keystoreKeyProvider = { obtainCachedOrLoadKey(keyLoader) },
+            generateKeystoreIvManually = generateIvManually
+        )
+
+        internal fun hasCachedKeystoreKeyForTest(): Boolean = cachedKeystoreKey != null
+
         internal fun softwareForTest(
             secretKeyBytes: ByteArray = ByteArray(AES_KEY_BYTES) { (it + 1).toByte() }
         ): LanPasswordCipher {
@@ -55,28 +73,15 @@ internal interface LanPasswordCipher {
             )
         }
 
-        private fun obtainKeystoreKeyOrNull(): SecretKey? {
+        private fun obtainKeystoreKeyOrNull(): SecretKey? =
+            obtainCachedOrLoadKey(::loadAndroidKeystoreKeyOrNull)
+
+        private fun obtainCachedOrLoadKey(loader: () -> SecretKey?): SecretKey? {
             cachedKeystoreKey?.let { return it }
             return synchronized(keystoreLock) {
                 cachedKeystoreKey?.let { return@synchronized it }
                 val key = try {
-                    val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-                    val existing = (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
-                    if (existing != null) {
-                        existing
-                    } else {
-                        val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-                        val spec = KeyGenParameterSpec.Builder(
-                            KEY_ALIAS,
-                            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-                        )
-                            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                            .setKeySize(AES_KEY_BYTES * 8)
-                            .build()
-                        keyGenerator.init(spec)
-                        keyGenerator.generateKey()
-                    }
+                    loader()
                 } catch (_: Exception) {
                     null
                 } catch (_: LinkageError) {
@@ -87,6 +92,25 @@ internal interface LanPasswordCipher {
                 }
                 key
             }
+        }
+
+        private fun loadAndroidKeystoreKeyOrNull(): SecretKey? {
+            val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            val existing = (keyStore.getEntry(KEY_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
+            if (existing != null) {
+                return existing
+            }
+            val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(AES_KEY_BYTES * 8)
+                .build()
+            keyGenerator.init(spec)
+            return keyGenerator.generateKey()
         }
 
         private fun readLegacyFallbackKeyOrNull(prefs: SharedPreferences): SecretKey? {
@@ -105,35 +129,56 @@ internal interface LanPasswordCipher {
     }
 
     private class KeystoreFirstCipher(
-        private val prefs: SharedPreferences
+        private val prefs: SharedPreferences,
+        private val keystoreKeyProvider: () -> SecretKey? = ::obtainKeystoreKeyOrNull,
+        private val generateKeystoreIvManually: Boolean = false
     ) : LanPasswordCipher {
         override fun encrypt(plaintext: String): String {
-            val keystoreKey = obtainKeystoreKeyOrNull()
+            val keystoreKey = keystoreKeyProvider()
                 ?: error("AndroidKeyStore is unavailable; refusing to store plaintext key")
-            return AesGcmCipher(PREFIX_KEYSTORE, keystoreKey, generateIvManually = false).encrypt(plaintext)
+            return try {
+                AesGcmCipher(
+                    prefix = PREFIX_KEYSTORE,
+                    secretKey = keystoreKey,
+                    generateIvManually = generateKeystoreIvManually
+                ).encrypt(plaintext)
+            } catch (e: Exception) {
+                invalidateCachedKeystoreKey()
+                throw e
+            }
         }
 
         override fun decrypt(encoded: String): String? {
             val prefix = encoded.substringBefore(':', "")
             return when (prefix) {
                 PREFIX_KEYSTORE -> {
-                    val key = obtainKeystoreKeyOrNull() ?: return null
-                    AesGcmCipher(PREFIX_KEYSTORE, key, generateIvManually = false).decrypt(encoded)
+                    val key = keystoreKeyProvider() ?: return null
+                    AesGcmCipher(
+                        prefix = PREFIX_KEYSTORE,
+                        secretKey = key,
+                        generateIvManually = generateKeystoreIvManually,
+                        onCipherFailure = ::invalidateCachedKeystoreKey
+                    ).decrypt(encoded)
                 }
                 PREFIX_SOFTWARE -> {
                     val legacyKey = readLegacyFallbackKeyOrNull(prefs) ?: return null
                     val decrypted = AesGcmCipher(PREFIX_SOFTWARE, legacyKey, generateIvManually = true)
                         .decrypt(encoded) ?: return null
                     // Transparently migrate legacy sw1 ciphertext to ks1 when keystore is available.
-                    val ksKey = obtainKeystoreKeyOrNull()
+                    val ksKey = keystoreKeyProvider()
                     if (ksKey != null) {
                         runCatching {
-                            val reEncrypted = AesGcmCipher(PREFIX_KEYSTORE, ksKey, generateIvManually = false)
-                                .encrypt(decrypted)
+                            val reEncrypted = AesGcmCipher(
+                                prefix = PREFIX_KEYSTORE,
+                                secretKey = ksKey,
+                                generateIvManually = generateKeystoreIvManually
+                            ).encrypt(decrypted)
                             prefs.edit {
                                 putString(SettingsManager.KEY_ALLOW_LAN_PASSWORD_ENC, reEncrypted)
                                 remove(FALLBACK_KEY_PREF)
                             }
+                        }.onFailure {
+                            invalidateCachedKeystoreKey()
                         }
                     }
                     decrypted
@@ -146,7 +191,8 @@ internal interface LanPasswordCipher {
     private class AesGcmCipher(
         private val prefix: String,
         private val secretKey: SecretKey,
-        private val generateIvManually: Boolean
+        private val generateIvManually: Boolean,
+        private val onCipherFailure: (() -> Unit)? = null
     ) : LanPasswordCipher {
         private val random = SecureRandom()
 
@@ -170,15 +216,24 @@ internal interface LanPasswordCipher {
         override fun decrypt(encoded: String): String? {
             val parts = encoded.split(':')
             if (parts.size != 3 || parts[0] != prefix) return null
+            val dec = Base64.getDecoder()
+            val iv = try {
+                dec.decode(parts[1])
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+            val cipherBytes = try {
+                dec.decode(parts[2])
+            } catch (_: IllegalArgumentException) {
+                return null
+            }
+            if (iv.isEmpty() || cipherBytes.isEmpty()) return null
             return try {
-                val dec = Base64.getDecoder()
-                val iv = dec.decode(parts[1])
-                val cipherBytes = dec.decode(parts[2])
-                if (iv.isEmpty() || cipherBytes.isEmpty()) return null
                 val cipher = Cipher.getInstance(TRANSFORMATION)
                 cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
                 String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
             } catch (_: Exception) {
+                onCipherFailure?.invoke()
                 null
             }
         }

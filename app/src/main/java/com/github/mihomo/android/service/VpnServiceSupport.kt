@@ -34,6 +34,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -46,6 +47,11 @@ internal const val NETWORK_NOTIFY_DEBOUNCE_MS = 150L
 internal const val SCREEN_OFF_SUSPEND_DEBOUNCE_MS = 5_000L
 internal const val NOTIFICATION_THROTTLE_MS = 3_000L
 
+private const val PRIORITY_ETHERNET = 4
+private const val PRIORITY_WIFI = 3
+private const val PRIORITY_CELLULAR = 2
+private const val PRIORITY_OTHER = 1
+
 data class VpnState(
     val status: Status = Status.STOPPED,
     val upSpeed: String = "0 KB/s",
@@ -56,6 +62,10 @@ data class VpnState(
     val error: String? = null,
     /** Wall-clock time the tunnel reached RUNNING; 0 when it is not running. */
     val startedAtMs: Long = 0L,
+    /** True on API 29+ when this VPN is configured as the system Always-on VPN. */
+    val isAlwaysOn: Boolean = false,
+    /** True on API 29+ when Always-on VPN lockdown ("Block connections without VPN") is enabled. */
+    val isLockdownEnabled: Boolean = false,
 ) {
     enum class Status {
         STOPPED, STARTING, RUNNING, STOPPING
@@ -63,81 +73,126 @@ data class VpnState(
 }
 
 /**
- * Tracks all active physical (non-VPN) networks so losing a secondary network
- * (e.g. cellular dropping while Wi-Fi remains active) falls back cleanly to a
- * remaining healthy physical network instead of clearing tracked DNS state.
+ * Pure capability descriptor used to evaluate physical network eligibility and transport
+ * priority without Android framework mocks in JVM unit tests.
+ */
+internal data class PhysicalNetworkInfo(
+    val isVpn: Boolean,
+    val hasInternet: Boolean,
+    val isValidated: Boolean,
+    val hasEthernet: Boolean = false,
+    val hasWifi: Boolean = false,
+    val hasCellular: Boolean = false,
+)
+
+internal fun isEligiblePhysicalNetwork(info: PhysicalNetworkInfo?): Boolean =
+    info != null && !info.isVpn && info.hasInternet && info.isValidated
+
+internal fun physicalTransportPriority(info: PhysicalNetworkInfo): Int = when {
+    info.hasEthernet -> PRIORITY_ETHERNET
+    info.hasWifi -> PRIORITY_WIFI
+    info.hasCellular -> PRIORITY_CELLULAR
+    else -> PRIORITY_OTHER
+}
+
+/**
+ * Picks the single highest-priority validated physical network from [candidates] (breaking ties
+ * by preferring the most recently added candidate) so dual-homed Wi-Fi + cellular devices never
+ * ping-pong DNS/underlying-network selection.
+ */
+internal fun <T> selectPrimaryPhysicalNetwork(candidates: Map<T, PhysicalNetworkInfo>): T? {
+    var bestKey: T? = null
+    var bestPriority = -1
+    for ((key, info) in candidates) {
+        if (!isEligiblePhysicalNetwork(info)) continue
+        val priority = physicalTransportPriority(info)
+        if (priority >= bestPriority) {
+            bestPriority = priority
+            bestKey = key
+        }
+    }
+    return bestKey
+}
+
+private fun NetworkCapabilities.toPhysicalNetworkInfo(): PhysicalNetworkInfo =
+    PhysicalNetworkInfo(
+        isVpn = hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+        hasInternet = hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+        isValidated = hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+        hasEthernet = hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET),
+        hasWifi = hasTransport(NetworkCapabilities.TRANSPORT_WIFI),
+        hasCellular = hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+    )
+
+/**
+ * Tracks all validated physical (non-VPN) networks and deterministically selects a single
+ * primary network by transport priority (Ethernet > Wi-Fi > Cellular > Other) so losing a
+ * secondary network falls back cleanly while dual-homed Wi-Fi + cellular never causes DNS
+ * ping-pong.
  */
 internal class PhysicalNetworkCallback(
     private val connectivityProvider: () -> ConnectivityManager?,
     private val onPhysicalNetworkEvent: () -> Unit,
 ) : ConnectivityManager.NetworkCallback() {
     private val lock = Any()
-    private val activePhysicalNetworks = LinkedHashSet<Network>()
+    private val activePhysicalNetworks = LinkedHashMap<Network, PhysicalNetworkInfo>()
     private var lastDispatchedNetwork: Network? = null
     private var lastDispatchedDnsSignature: String? = null
 
     override fun onAvailable(network: Network) {
-        if (!isPhysicalNetwork(network)) return
+        val info = readPhysicalInfo(network) ?: return
+        if (!isEligiblePhysicalNetwork(info)) return
         val shouldNotify = synchronized(lock) {
-            activePhysicalNetworks.add(network)
-            ClashCore.updateTrackedPhysicalNetwork(network)
-            if (lastDispatchedNetwork != network) {
-                lastDispatchedNetwork = network
-                lastDispatchedDnsSignature = null
-                true
-            } else {
-                false
-            }
+            activePhysicalNetworks[network] = info
+            refreshPrimaryLocked(dnsChangedNetwork = null, dnsSig = null)
         }
         if (shouldNotify) onPhysicalNetworkEvent()
     }
 
     override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
-        if (!isPhysicalNetwork(network)) return
+        val info = readPhysicalInfo(network) ?: return
+        if (!isEligiblePhysicalNetwork(info)) return
         val dnsSig = linkProperties.dnsServers.mapNotNull { it.hostAddress }.joinToString(",")
         val shouldNotify = synchronized(lock) {
-            activePhysicalNetworks.add(network)
-            ClashCore.updateTrackedPhysicalNetwork(network)
-            if (lastDispatchedNetwork != network || lastDispatchedDnsSignature != dnsSig) {
-                lastDispatchedNetwork = network
-                lastDispatchedDnsSignature = dnsSig
-                true
-            } else {
-                false
-            }
+            activePhysicalNetworks[network] = info
+            refreshPrimaryLocked(dnsChangedNetwork = network, dnsSig = dnsSig)
         }
         if (shouldNotify) onPhysicalNetworkEvent()
     }
 
     override fun onLost(network: Network) {
         Log.i(SERVICE_TAG, "Physical network lost: $network")
-        synchronized(lock) {
+        val shouldNotify = synchronized(lock) {
             activePhysicalNetworks.remove(network)
-            if (lastDispatchedNetwork == network) {
-                val fallback = activePhysicalNetworks.lastOrNull { isPhysicalNetwork(it) }
-                lastDispatchedNetwork = fallback
-                lastDispatchedDnsSignature = null
-                ClashCore.updateTrackedPhysicalNetwork(fallback)
-            }
+            refreshPrimaryLocked(dnsChangedNetwork = null, dnsSig = null)
         }
-        onPhysicalNetworkEvent()
+        if (shouldNotify) onPhysicalNetworkEvent()
     }
 
     override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
         if (networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
-        if (!networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
+        val info = networkCapabilities.toPhysicalNetworkInfo()
         val shouldNotify = synchronized(lock) {
-            activePhysicalNetworks.add(network)
-            ClashCore.updateTrackedPhysicalNetwork(network)
-            if (lastDispatchedNetwork != network) {
-                lastDispatchedNetwork = network
-                lastDispatchedDnsSignature = null
-                true
+            if (isEligiblePhysicalNetwork(info)) {
+                activePhysicalNetworks[network] = info
             } else {
-                false
+                activePhysicalNetworks.remove(network)
             }
+            refreshPrimaryLocked(dnsChangedNetwork = null, dnsSig = null)
         }
         if (shouldNotify) onPhysicalNetworkEvent()
+    }
+
+    fun currentPrimaryNetwork(): Network? {
+        synchronized(lock) {
+            val tracked = selectPrimaryPhysicalNetwork(activePhysicalNetworks)
+            if (tracked != null && isPhysicalNetwork(tracked)) {
+                return tracked
+            }
+        }
+        val cm = connectivityProvider() ?: return null
+        val active = cm.activeNetwork ?: return null
+        return active.takeIf(::isPhysicalNetwork)
     }
 
     fun clear() {
@@ -148,11 +203,29 @@ internal class PhysicalNetworkCallback(
         }
     }
 
-    private fun isPhysicalNetwork(network: Network): Boolean {
-        val cm = connectivityProvider() ?: return false
-        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
-        return caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    private fun refreshPrimaryLocked(dnsChangedNetwork: Network?, dnsSig: String?): Boolean {
+        val primary = selectPrimaryPhysicalNetwork(activePhysicalNetworks)
+        ClashCore.updateTrackedPhysicalNetwork(primary)
+        if (primary != lastDispatchedNetwork) {
+            lastDispatchedNetwork = primary
+            lastDispatchedDnsSignature = if (primary != null && primary == dnsChangedNetwork) dnsSig else null
+            return true
+        }
+        if (primary != null && primary == dnsChangedNetwork && dnsSig != lastDispatchedDnsSignature) {
+            lastDispatchedDnsSignature = dnsSig
+            return true
+        }
+        return false
     }
+
+    private fun readPhysicalInfo(network: Network): PhysicalNetworkInfo? {
+        val cm = connectivityProvider() ?: return null
+        val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull() ?: return null
+        return caps.toPhysicalNetworkInfo()
+    }
+
+    private fun isPhysicalNetwork(network: Network): Boolean =
+        isEligiblePhysicalNetwork(readPhysicalInfo(network))
 }
 
 internal class VpnSystemMonitors(
@@ -200,12 +273,15 @@ internal class VpnSystemMonitors(
                 val request = NetworkRequest.Builder()
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                     .build()
                 cm.registerNetworkCallback(request, networkCallback)
                 networkCallbackRegistered = true
             }
         }
     }
+
+    fun currentPrimaryPhysicalNetwork(): Network? = networkCallback.currentPrimaryNetwork()
 
     fun unregisterAll() {
         if (screenStateReceiverRegistered) {
@@ -377,37 +453,58 @@ internal class VpnTrafficMonitor(
             val foreground = isForegroundProvider()
             delay(if (foreground) 1_000L else 3_000L)
             if (!isInteractiveProvider() || stateFlow.value.status != VpnState.Status.RUNNING) break
-            val (nextState, notificationText) = computeUpdatedTrafficSnapshot(stateFlow.value, foreground)
-            if (nextState != null) {
-                stateFlow.value = nextState
+            val notificationText = updateRunningTrafficStateAtomically(
+                stateFlow = stateFlow,
+                isUiInForeground = foreground,
+                queryTrafficNow = ClashCore::queryTrafficNow,
+                queryTrafficTotal = ClashCore::queryTrafficTotal
+            )
+            if (notificationText != null && stateFlow.value.status == VpnState.Status.RUNNING) {
+                notificationController.updateNotification(notificationText, throttled = true)
             }
-            notificationController.updateNotification(notificationText, throttled = true)
         }
     }
 }
 
-internal fun computeUpdatedTrafficSnapshot(
-    cur: VpnState,
+internal fun updateRunningTrafficStateAtomically(
+    stateFlow: MutableStateFlow<VpnState>,
     isUiInForeground: Boolean,
-): Pair<VpnState?, String> {
-    val now = ClashCore.queryTrafficNow()
+    queryTrafficNow: () -> Long,
+    queryTrafficTotal: () -> Long,
+): String? {
+    val before = stateFlow.value
+    if (before.status != VpnState.Status.RUNNING) return null
+    val now = queryTrafficNow()
     val upStr = now.trafficSpeedUpload()
     val downStr = now.trafficSpeedDownload()
-    val speedChanged = cur.upSpeed != upStr || cur.downSpeed != downStr
-    var nextState: VpnState? = null
-    if (isUiInForeground || now != 0L || speedChanged) {
-        val total = ClashCore.queryTrafficTotal()
-        val totalUpStr = total.trafficUpload()
-        val totalDownStr = total.trafficDownload()
-        val totalChanged = cur.totalUp != totalUpStr || cur.totalDown != totalDownStr
-        if (speedChanged || totalChanged) {
-            nextState = cur.copy(
-                upSpeed = upStr,
-                downSpeed = downStr,
-                totalUp = totalUpStr,
-                totalDown = totalDownStr
-            )
+    val speedChanged = before.upSpeed != upStr || before.downSpeed != downStr
+    val total = if (isUiInForeground || now != 0L || speedChanged) queryTrafficTotal() else null
+    val totalUpStr = total?.trafficUpload()
+    val totalDownStr = total?.trafficDownload()
+
+    var updatedWhileRunning = false
+    stateFlow.update { current ->
+        if (current.status != VpnState.Status.RUNNING) {
+            current
+        } else {
+            updatedWhileRunning = true
+            val nextTotalUp = totalUpStr ?: current.totalUp
+            val nextTotalDown = totalDownStr ?: current.totalDown
+            val changed = current.upSpeed != upStr ||
+                current.downSpeed != downStr ||
+                current.totalUp != nextTotalUp ||
+                current.totalDown != nextTotalDown
+            if (changed) {
+                current.copy(
+                    upSpeed = upStr,
+                    downSpeed = downStr,
+                    totalUp = nextTotalUp,
+                    totalDown = nextTotalDown
+                )
+            } else {
+                current
+            }
         }
     }
-    return nextState to "\u2191 $upStr   \u2193 $downStr"
+    return if (updatedWhileRunning) "\u2191 $upStr   \u2193 $downStr" else null
 }

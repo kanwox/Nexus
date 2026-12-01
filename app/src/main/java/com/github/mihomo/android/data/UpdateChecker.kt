@@ -3,6 +3,8 @@
 package com.github.mihomo.android.data
 
 import android.content.Context
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.os.Build
 import com.github.mihomo.android.service.MihomoVpnService
 import com.github.mihomo.android.service.VpnState
@@ -91,19 +93,24 @@ object UpdateChecker {
 
     internal fun activeProxyClientPortsForTest(): Set<Int> = proxyClients.keys.toSet()
 
+    private val TRUSTED_RELEASE_HOSTS = setOf(
+        "github.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com"
+    )
+
     /**
-     * Enforces HTTPS and an official GitHub release host allowlist on all URLs returned from the
-     * GitHub Releases API so a compromised/MITM JSON payload cannot redirect downloads to HTTP
-     * or arbitrary third-party hosts.
+     * Enforces HTTPS and an exact official GitHub release host allowlist on all URLs returned
+     * from the GitHub Releases API (and update download redirects) so a compromised payload or
+     * redirect cannot pivot to HTTP, user-uploaded `raw.githubusercontent.com` / `gist`, or
+     * arbitrary third-party hosts.
      */
     internal fun isTrustedReleaseUrl(url: String): Boolean {
         val parsed = url.trim().toHttpUrlOrNull() ?: return false
         if (parsed.scheme != "https") return false
         val host = parsed.host.lowercase(Locale.ROOT)
-        return host == "github.com" ||
-            host == "objects.githubusercontent.com" ||
-            host == "release-assets.githubusercontent.com" ||
-            host.endsWith(".githubusercontent.com")
+        return host in TRUSTED_RELEASE_HOSTS
     }
 
     /**
@@ -161,13 +168,24 @@ object UpdateChecker {
         data class Error(val message: String) : CheckResult()
     }
 
+    private fun selfPackageInfo(context: Context): PackageInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageInfo(
+                context.packageName,
+                PackageManager.PackageInfoFlags.of(0L)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0)
+        }
+
     /**
      * Reads the installed version from the package manager instead of a hand-maintained
      * constant, so bumping versionName in the build script can never drift from it.
      */
     fun installedVersion(context: Context): String {
         return runCatching {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+            selfPackageInfo(context).versionName
         }.getOrNull() ?: "unknown"
     }
 
@@ -180,7 +198,7 @@ object UpdateChecker {
      * hijacked package name is — and that is checked separately by signature).
      */
     fun installedVersionCode(context: Context): Long = runCatching {
-        val info = context.packageManager.getPackageInfo(context.packageName, 0)
+        val info = selfPackageInfo(context)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode
         else @Suppress("DEPRECATION") info.versionCode.toLong()
     }.getOrDefault(-1L)

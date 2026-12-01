@@ -2,8 +2,14 @@
 
 package com.github.mihomo.android.data
 
+import android.content.ClipData
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.os.Build
+import androidx.core.content.FileProvider
+import com.github.mihomo.android.MihomoApplication
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -37,6 +43,9 @@ object DiagnosticsExporter {
     /** Old export files beyond this count are pruned so the cache directory stays bounded. */
     private const val MAX_EXPORTS = 10
 
+    /** Cap embedded redacted crash report size so a giant crash dump cannot bloat exports. */
+    private const val MAX_CRASH_REPORT_CHARS = 16_384
+
     // ---------------------------------------------------------------------------
     // Redaction rules (pure, ordered, applied top to bottom)
     // ---------------------------------------------------------------------------
@@ -45,8 +54,12 @@ object DiagnosticsExporter {
     private class Rule(val regex: Regex, val replacement: String)
 
     private const val SENSITIVE_KEYS_PATTERN =
-        "access_token|refresh_token|private_key|private-key|passphrase|authorization|" +
-            "auth_token|secret_key|client_secret|api_key|apikey|password|passwd|secret|token|auth|psk|uuid"
+        "pre-shared-key|pre_shared_key|access_token|refresh_token|private_key|private-key|" +
+            "passphrase|authorization|auth_token|secret_key|client_secret|set-cookie|short-id|" +
+            "short_id|api_key|apikey|password|passwd|secret|token|cookie|auth|psk|uuid"
+
+    private const val BARE_CREDENTIAL_CHAR =
+        """(?:\\\\|\\["']|[A-Za-z0-9+/=_!@#$%^&~.-]|["'](?=[A-Za-z0-9+/=_!@#$%^&~.-]))"""
 
     private val httpUrlRegex = Regex("""(?i)\bhttps?://[^\s"'?#]+""")
     private val mixedPathTokenRegex =
@@ -67,13 +80,13 @@ object DiagnosticsExporter {
             "\$1***"
         ),
         // 2. Proxy deep links without '@host' (e.g. opaque base64 vmess://eyJ..., ss://YWVz...,
-        //    ssr://..., trojan://..., vless://..., hysteria2://..., tuic://...). When '@' was
-        //    present, rule 1 already rewrote the prefix to `scheme://***` and preserved the
-        //    host:port structure; `(?!\*\*\*)` keeps that host:port intact while wiping opaque
-        //    base64 payloads completely.
+        //    ssr://..., trojan://..., vless://..., hysteria2://..., tuic://..., wireguard://...,
+        //    wg://..., anytls://..., snell://...). When '@' was present, rule 1 already rewrote
+        //    the prefix to `scheme://***` and preserved the host:port structure; `(?!\*\*\*)`
+        //    keeps that host:port intact while wiping opaque payloads completely.
         Rule(
             Regex(
-                """(?i)\b((?:vmess|vless|ss|ssr|trojan|hysteria2|hy2|tuic)://)(?!\*\*\*)[^\s"'?#]+(?:\?[^\s"'#]*)?(?:#[^\s"']*)?"""
+                """(?i)\b((?:vmess|vless|ss|ssr|trojan|hysteria2|hy2|tuic|wireguard|wg|anytls|snell)://)(?!\*\*\*)[^\s"'?#]+(?:\?[^\s"'#]*)?(?:#[^\s"']*)?"""
             ),
             "\$1***"
         ),
@@ -92,7 +105,7 @@ object DiagnosticsExporter {
         //    could win and leave "ature=x" behind.
         Rule(
             Regex(
-                """(?i)([?&](?:access_token|refresh_token|private_key|private-key|passphrase|signature|auth_token|secret_key|client_secret|api_key|apikey|password|passwd|secret|token|auth|sign|sig|psk|key|uuid)=)([^&\s"']+)"""
+                """(?i)([?&](?:pre-shared-key|pre_shared_key|access_token|refresh_token|private_key|private-key|passphrase|signature|auth_token|secret_key|client_secret|short-id|short_id|api_key|apikey|password|passwd|secret|token|cookie|auth|sign|sig|psk|key|uuid)=)([^&\s"']+)"""
             ),
             "\$1***"
         ),
@@ -150,13 +163,14 @@ object DiagnosticsExporter {
             "\$1\$2***\$3"
         ),
         // 12. Bare (unquoted) credential assignments in YAML/log text ("secret: x",
-        //     "password=x", "psk: x", "api_key=x"). Values of >=8 credential characters
-        //     or >=4 characters containing `!`, `@`, or an embedded `"` / `\"` are masked,
-        //     keeping short prose words like "password: none" readable and never consuming
-        //     a closing JSON quote.
+        //     "password=x", "psk: x", "short-id: x", "pre-shared-key: x", "cookie: x").
+        //     Values of >=4 credential characters are masked (catching short passwords like
+        //     "123456"), while harmless sentinel words ("none", "null", "true", "false",
+        //     "empty") and auth-scheme keywords ("bearer", "basic", handled by rules 7-8)
+        //     remain readable and a closing JSON quote is never consumed.
         Rule(
             Regex(
-                """(?i)\b($SENSITIVE_KEYS_PATTERN)\b(\s*[=:]\s*)(?!\*\*\*)(?:(?=(?:\\\\|\\["']|[A-Za-z0-9+/=_!@#$%^&~.-]|["'](?=[A-Za-z0-9+/=_!@#$%^&~.-]))*[!@"'])(?:\\\\|\\["']|[A-Za-z0-9+/=_!@#$%^&~.-]|["'](?=[A-Za-z0-9+/=_!@#$%^&~.-])){4,}|(?:\\\\|\\["']|[A-Za-z0-9+/=_!@#$%^&~.-]|["'](?=[A-Za-z0-9+/=_!@#$%^&~.-])){8,})"""
+                """(?i)\b($SENSITIVE_KEYS_PATTERN)\b(\s*[=:]\s*)(?!\*\*\*)(?!(?:none|null|true|false|empty|bearer|basic)(?!$BARE_CREDENTIAL_CHAR))$BARE_CREDENTIAL_CHAR{4,}"""
             ),
             "\$1\$2***"
         ),
@@ -278,9 +292,11 @@ object DiagnosticsExporter {
      */
     fun buildDiagnosticsJson(context: Context): String {
         val appContext = context.applicationContext
+        val settings = SettingsManager(appContext)
         val vpnState = safeOrNull {
             com.github.mihomo.android.service.MihomoVpnService.vpnState.value
         }
+        val lastCrash = readRedactedLastCrash(appContext)
         val root = buildJsonObject {
             put("generatedAt", isoNow())
             put("app", buildJsonObject {
@@ -298,17 +314,25 @@ object DiagnosticsExporter {
             put("vpn", buildJsonObject {
                 put("status", vpnState?.status?.name ?: "UNKNOWN")
                 put("coreVersion", redact(vpnState?.coreVersion.orEmpty()))
+                put("isAlwaysOn", vpnState?.isAlwaysOn ?: false)
+                put("isLockdownEnabled", vpnState?.isLockdownEnabled ?: false)
             })
             put("core", buildJsonObject {
                 put("apiVersion", redact(safeOrNull { MihomoApi.version() } ?: "unavailable"))
                 put("nativeVersion", redact(com.github.mihomo.android.core.ClashCore.getCoreVersion()))
             })
             put("runtime", buildJsonObject {
-                put("tunnelMode", redact(SettingsManager(appContext).tunnelMode))
+                put("tunnelMode", redact(settings.tunnelMode))
+                put("tunStack", redact(settings.tunStack))
+                put("ipv6Enabled", settings.ipv6Enabled)
+                put("perAppProxyMode", settings.perAppProxyMode.name)
                 put("activeConnections", safeOrNull { RequestRepository.activeCountFlow.value } ?: 0)
                 put("proxyProviderCount", safeOrNull { MihomoApi.proxyProviders().size } ?: -1)
                 put("ruleProviderCount", safeOrNull { MihomoApi.ruleProviders().size } ?: -1)
             })
+            if (lastCrash != null) {
+                put("lastCrash", lastCrash)
+            }
             put("recentLogs", buildJsonArray {
                 val tailLogs = safeOrNull { LogRepository.logsFlow.value.takeLast(LOG_TAIL_COUNT) }
                     ?: emptyList()
@@ -323,6 +347,21 @@ object DiagnosticsExporter {
             })
         }
         return redact(prettyJson.encodeToString(JsonObject.serializer(), root))
+    }
+
+    /**
+     * Creates a share [Intent] backed by [FileProvider] for a diagnostics JSON file written
+     * under `cacheDir/diagnostics/` (matching `res/xml/file_paths.xml`).
+     */
+    fun createShareIntent(context: Context, file: File): Intent {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        return Intent(Intent.ACTION_SEND).apply {
+            type = "application/json"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, file.name)
+            clipData = ClipData.newUri(context.contentResolver, file.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
     }
 
     /**
@@ -369,12 +408,31 @@ object DiagnosticsExporter {
         null
     }
 
+    private fun readRedactedLastCrash(context: Context): String? = safeOrNull {
+        val file = File(context.filesDir, MihomoApplication.CRASH_FILE_NAME)
+        if (!file.isFile) return@safeOrNull null
+        val content = file.readText(Charsets.UTF_8).trim()
+        if (content.isEmpty()) return@safeOrNull null
+        redact(content.take(MAX_CRASH_REPORT_CHARS))
+    }
+
+    private fun selfPackageInfo(context: Context): PackageInfo =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.packageManager.getPackageInfo(
+                context.packageName,
+                PackageManager.PackageInfoFlags.of(0L)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            context.packageManager.getPackageInfo(context.packageName, 0)
+        }
+
     private fun installedVersionName(context: Context): String = safeOrNull {
-        context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        selfPackageInfo(context).versionName
     } ?: "unknown"
 
     private fun installedVersionCode(context: Context): Long = safeOrNull {
-        val info = context.packageManager.getPackageInfo(context.packageName, 0)
+        val info = selfPackageInfo(context)
         @Suppress("DEPRECATION")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info.longVersionCode else info.versionCode.toLong()
     } ?: -1L

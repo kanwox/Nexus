@@ -4,15 +4,22 @@ package com.github.mihomo.android.ui
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
+import com.github.mihomo.android.data.ConfigManager
+import com.github.mihomo.android.data.NetworkClients
+import com.github.mihomo.android.data.ProfileStore
 import com.github.mihomo.android.data.SettingsManager
+import com.github.mihomo.android.data.SsrfBlockedException
 import com.github.mihomo.android.data.UpdateChecker
 import com.github.mihomo.android.data.UpdateDownloadResult
 import com.github.mihomo.android.data.UpdateVerifier
+import com.github.mihomo.android.data.createSafeDns
+import com.github.mihomo.android.data.redactUrl
 import com.github.mihomo.android.i18n.AppStrings
 import com.github.mihomo.android.service.MihomoVpnService
 import com.github.mihomo.android.service.VpnState
@@ -29,13 +36,24 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.net.InetSocketAddress
+import java.net.ProtocolException
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 private const val MAX_UPDATE_APK_BYTES = 200L * 1024 * 1024
+private const val MAX_SUMS_TEXT_BYTES = 1L * 1024 * 1024
+private const val MAX_UPDATE_REDIRECT_HOPS = 10
+private const val HTTP_MOVED_TEMP = 307
+private const val HTTP_MOVED_PERM = 308
+private const val MIN_PORT = 1
+private const val MAX_PORT = 65535
 private const val UPDATE_COPY_BUFFER_BYTES = 64 * 1024
 private const val UPDATE_PROGRESS_CHUNK_BYTES = 512L * 1024
 private const val READY_TOAST_DURATION_MS = 2000L
@@ -76,6 +94,93 @@ internal fun canReuseReadyDownload(
         state.file.isFile &&
         (requestedAssetName == null || state.assetName == requestedAssetName)
 
+internal fun isExpectedHashMissingWhenRequired(
+    hasSumsAsset: Boolean,
+    expectedHash: String?
+): Boolean = hasSumsAsset && expectedHash.isNullOrBlank()
+
+/**
+ * Enforces HTTPS + [UpdateChecker.isTrustedReleaseUrl] on the initial request and every HTTP
+ * redirect hop so update downloads (direct or proxied) can never be downgraded to HTTP or
+ * redirected off official GitHub release hosts.
+ */
+internal fun createTrustedReleaseRedirectInterceptor(
+    urlValidator: (String) -> Boolean = UpdateChecker::isTrustedReleaseUrl
+): Interceptor = Interceptor { chain ->
+    var currentRequest = chain.request()
+    val initialUrl = currentRequest.url.toString()
+    if (!urlValidator(initialUrl)) {
+        throw SsrfBlockedException("不受信任的更新地址：${redactUrl(initialUrl)}")
+    }
+    var response = chain.proceed(currentRequest)
+    var redirectCount = 0
+    while (response.isRedirect) {
+        val location = response.header("Location")?.trim()
+        if (location.isNullOrEmpty()) return@Interceptor response
+        val statusCode = response.code
+        response.close()
+        val nextUrl = currentRequest.url.resolve(location)
+            ?: throw SsrfBlockedException("无效的更新重定向地址：${redactUrl(location)}")
+        val nextUrlStr = nextUrl.toString()
+        if (!urlValidator(nextUrlStr)) {
+            throw SsrfBlockedException("不受信任的更新重定向地址：${redactUrl(nextUrlStr)}")
+        }
+        redirectCount++
+        if (redirectCount > MAX_UPDATE_REDIRECT_HOPS) {
+            throw ProtocolException("Too many update redirects: $redirectCount")
+        }
+        currentRequest = buildUpdateRedirectRequest(currentRequest, statusCode, nextUrl)
+        response = chain.proceed(currentRequest)
+    }
+    response
+}
+
+private fun buildUpdateRedirectRequest(
+    previousRequest: Request,
+    statusCode: Int,
+    targetUrl: HttpUrl
+): Request {
+    val builder = previousRequest.newBuilder().url(targetUrl)
+    val sameOrigin = previousRequest.url.scheme == targetUrl.scheme &&
+        previousRequest.url.host == targetUrl.host &&
+        previousRequest.url.port == targetUrl.port
+    if (!sameOrigin) {
+        builder.removeHeader("Authorization")
+        builder.removeHeader("Cookie")
+        builder.removeHeader("Proxy-Authorization")
+    }
+    val preserveMethod = statusCode == HTTP_MOVED_TEMP || statusCode == HTTP_MOVED_PERM
+    if (!preserveMethod && previousRequest.method != "GET" && previousRequest.method != "HEAD") {
+        builder.get()
+        builder.removeHeader("Transfer-Encoding")
+        builder.removeHeader("Content-Length")
+        builder.removeHeader("Content-Type")
+    }
+    return builder.build()
+}
+
+private fun getArchivePackageInfoCompat(
+    pm: PackageManager,
+    apkPath: String,
+    flags: Int
+): PackageInfo? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    pm.getPackageArchiveInfo(apkPath, PackageManager.PackageInfoFlags.of(flags.toLong()))
+} else {
+    @Suppress("DEPRECATION")
+    pm.getPackageArchiveInfo(apkPath, flags)
+}
+
+private fun getInstalledPackageInfoCompat(
+    pm: PackageManager,
+    packageName: String,
+    flags: Int
+): PackageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+    pm.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(flags.toLong()))
+} else {
+    @Suppress("DEPRECATION")
+    pm.getPackageInfo(packageName, flags)
+}
+
 /**
  * Owns APK update download, checksum verification, and pre-install verification outside
  * any screen's composition scope. Leaving AboutScreen does not cancel an active download,
@@ -94,28 +199,50 @@ object UpdateDownloadManager {
     private var downloadJob: Job? = null
     private var pendingUnknownSourcesApk: File? = null
 
-    private val updateHttpClient by lazy {
-        OkHttpClient.Builder()
+    private val updateHttpClient: OkHttpClient by lazy {
+        NetworkClients.baseClient.newBuilder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .callTimeout(10, TimeUnit.MINUTES)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addInterceptor(createTrustedReleaseRedirectInterceptor())
+            .dns(createSafeDns { false })
             .build()
     }
 
-    private fun downloadCandidateClients(mixedPort: Int, vpnRunning: Boolean): List<OkHttpClient> =
-        if (vpnRunning) listOf(UpdateChecker.localProxyClient(mixedPort), updateHttpClient)
-        else listOf(updateHttpClient)
+    private fun buildProxyDownloadClient(port: Int): OkHttpClient {
+        require(port in MIN_PORT..MAX_PORT) { "Invalid local proxy port: $port" }
+        return NetworkClients.baseClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(60, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.MINUTES)
+            .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", port)))
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addInterceptor(createTrustedReleaseRedirectInterceptor())
+            .build()
+    }
+
+    internal fun downloadCandidateClients(mixedPort: Int, vpnRunning: Boolean): List<OkHttpClient> =
+        if (vpnRunning && mixedPort in MIN_PORT..MAX_PORT) {
+            listOf(buildProxyDownloadClient(mixedPort), updateHttpClient)
+        } else {
+            listOf(updateHttpClient)
+        }
 
     private fun fetchTextAsset(
         asset: UpdateChecker.ReleaseAsset,
         mixedPort: Int,
         vpnRunning: Boolean
     ): String? {
+        if (!UpdateChecker.isTrustedReleaseUrl(asset.browserDownloadUrl)) return null
         val request = Request.Builder().url(asset.browserDownloadUrl).build()
         for (client in downloadCandidateClients(mixedPort, vpnRunning)) {
             val text = runCatching {
                 client.newCall(request).execute().use { resp ->
-                    if (resp.isSuccessful) resp.body.string() else null
+                    if (!resp.isSuccessful) return@use null
+                    ConfigManager.readBodyCapped(resp, MAX_SUMS_TEXT_BYTES, "Empty checksum response")
                 }
             }.getOrNull()
             if (text != null) return text
@@ -145,6 +272,7 @@ object UpdateDownloadManager {
             var lastPercent = -1
             val result = downloadUpdateApk(
                 context = appContext,
+                token = token,
                 asset = asset,
                 sumsAsset = sumsAsset,
                 lang = lang,
@@ -281,40 +409,60 @@ object UpdateDownloadManager {
 
     private suspend fun downloadUpdateApk(
         context: Context,
+        token: Long,
         asset: UpdateChecker.ReleaseAsset,
         sumsAsset: UpdateChecker.ReleaseAsset?,
         lang: String,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         onProgress: (bytesRead: Long, totalBytes: Long) -> Unit
     ): UpdateDownloadResult = withContext(ioDispatcher) {
+        val dir = File(context.cacheDir, "updates").apply { mkdirs() }
+        val staged = File(dir, "nexus-update-$token.tmp")
+        val target = File(dir, "nexus-update-$token.apk")
         try {
+            if (!UpdateChecker.isTrustedReleaseUrl(asset.browserDownloadUrl)) {
+                return@withContext UpdateDownloadResult.Failure(AppStrings.get("settings_update_verify_failed", lang))
+            }
             val mixedPort = SettingsManager(context).mixedPort
             val vpnRunning = MihomoVpnService.vpnState.value.status == VpnState.Status.RUNNING
             val expectedHash = resolveExpectedHash(sumsAsset, asset.name, mixedPort, vpnRunning)
-
-            val dir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val target = File(dir, "nexus-update.apk")
-            if (isCachedApkValid(target, expectedHash)) {
-                return@withContext UpdateDownloadResult.Success(target, verified = true)
+            if (isExpectedHashMissingWhenRequired(sumsAsset != null, expectedHash)) {
+                return@withContext UpdateDownloadResult.Failure(
+                    AppStrings.get("settings_update_verify_failed", lang)
+                )
             }
 
-            clearDirectoryContents(dir)
+            findValidCachedApk(dir, expectedHash)?.let { cached ->
+                return@withContext UpdateDownloadResult.Success(cached, verified = true)
+            }
+
             val response = openSuccessfulApkResponse(asset.browserDownloadUrl, mixedPort, vpnRunning)
             response.use { resp ->
                 copyApkBody(
                     body = resp.body,
-                    target = target,
+                    target = staged,
                     tooLargeMessage = AppStrings.get("update_apk_too_large", lang),
                     checkActive = { coroutineContext.let { ensureActive() } },
                     onProgress = onProgress
                 )
             }
-            verifyDownloadedApk(context, target, expectedHash, lang)
+            val verifiedResult = verifyDownloadedApk(staged, expectedHash, lang)
+            if (verifiedResult !is UpdateDownloadResult.Success) {
+                deleteFileQuietly(staged)
+                return@withContext verifiedResult
+            }
+            ProfileStore.moveReplacingFile(staged, target)
+            if (activeToken.get() == token) {
+                pruneOtherUpdateFiles(dir, keepName = target.name)
+            }
+            UpdateDownloadResult.Success(target, verified = verifiedResult.verified)
         } catch (e: CancellationException) {
-            clearUpdatesDir(context)
+            deleteFileQuietly(staged)
+            deleteFileQuietly(target)
             throw e
         } catch (_: Exception) {
-            clearUpdatesDir(context)
+            deleteFileQuietly(staged)
+            deleteFileQuietly(target)
             UpdateDownloadResult.Failure(AppStrings.get("download_failed_short", lang))
         }
     }
@@ -330,18 +478,30 @@ object UpdateDownloadManager {
         }
     }
 
+    private fun findValidCachedApk(dir: File, expectedHash: String?): File? {
+        if (expectedHash == null) return null
+        val candidates = dir.listFiles { entry -> entry.isFile && entry.name.endsWith(".apk") } ?: return null
+        return candidates.firstOrNull { candidate -> isCachedApkValid(candidate, expectedHash) }
+    }
+
     private fun isCachedApkValid(target: File, expectedHash: String?): Boolean {
         if (expectedHash == null || !target.isFile) return false
         val cachedHash = UpdateVerifier.sha256HexOfFile(target) ?: return false
         return UpdateVerifier.verifySha256(cachedHash, expectedHash)
     }
 
-    private fun clearDirectoryContents(dir: File) {
-        dir.listFiles()?.forEach { entry -> entry.delete() }
+    private fun deleteFileQuietly(file: File) {
+        runCatching { if (file.exists()) file.delete() }
     }
 
-    private fun clearUpdatesDir(context: Context) {
-        runCatching { File(context.cacheDir, "updates").deleteRecursively() }
+    private fun pruneOtherUpdateFiles(dir: File, keepName: String) {
+        runCatching {
+            dir.listFiles()?.forEach { entry ->
+                if (entry.name != keepName) {
+                    entry.delete()
+                }
+            }
+        }
     }
 
     private fun openSuccessfulApkResponse(
@@ -399,7 +559,6 @@ object UpdateDownloadManager {
     }
 
     private fun verifyDownloadedApk(
-        context: Context,
         target: File,
         expectedHash: String?,
         lang: String
@@ -409,7 +568,6 @@ object UpdateDownloadManager {
         }
         val actual = UpdateVerifier.sha256HexOfFile(target)
         if (actual == null || !UpdateVerifier.verifySha256(actual, expectedHash)) {
-            clearUpdatesDir(context)
             return UpdateDownloadResult.Failure(AppStrings.get("settings_update_verify_failed", lang))
         }
         return UpdateDownloadResult.Success(target, verified = true)
@@ -424,7 +582,7 @@ object UpdateDownloadManager {
             @Suppress("DEPRECATION") PackageManager.GET_SIGNATURES
         }
         val archiveInfo = runCatching {
-            pm.getPackageArchiveInfo(apk.absolutePath, flags)
+            getArchivePackageInfoCompat(pm, apk.absolutePath, flags)
         }.getOrNull()
         if (archiveInfo == null) {
             runCatching { apk.delete() }
@@ -446,19 +604,31 @@ object UpdateDownloadManager {
         }
         val signaturesMatch = runCatching {
             if (useSigningInfo) {
-                val installedCerts = pm.getPackageInfo(
-                    context.packageName,
-                    PackageManager.GET_SIGNING_CERTIFICATES
-                ).signingInfo?.apkContentsSigners?.map { sig -> sig.toByteArray() } ?: emptyList()
-                val incomingCerts = archiveInfo.signingInfo?.apkContentsSigners?.map { sig ->
-                    sig.toByteArray()
-                } ?: emptyList()
-                UpdateVerifier.signaturesMatch(installedCerts, incomingCerts)
+                val installedSigningInfo = getInstalledPackageInfoCompat(
+                    pm = pm,
+                    packageName = context.packageName,
+                    flags = PackageManager.GET_SIGNING_CERTIFICATES
+                ).signingInfo
+                val incomingSigningInfo = archiveInfo.signingInfo
+                val installedCerts = installedSigningInfo?.apkContentsSigners?.map { sig -> sig.toByteArray() }
+                    ?: emptyList()
+                val incomingCerts = incomingSigningInfo?.apkContentsSigners?.map { sig -> sig.toByteArray() }
+                    ?: emptyList()
+                val incomingHistory = incomingSigningInfo?.signingCertificateHistory?.map { sig -> sig.toByteArray() }
+                    ?: emptyList()
+                UpdateVerifier.signingLineageMatches(
+                    installedSigners = installedCerts,
+                    incomingSigners = incomingCerts,
+                    incomingHistory = incomingHistory,
+                    installedHasMultipleSigners = installedSigningInfo?.hasMultipleSigners() == true,
+                    incomingHasMultipleSigners = incomingSigningInfo?.hasMultipleSigners() == true
+                )
             } else {
                 @Suppress("DEPRECATION")
-                val installedCerts = pm.getPackageInfo(
-                    context.packageName,
-                    PackageManager.GET_SIGNATURES
+                val installedCerts = getInstalledPackageInfoCompat(
+                    pm = pm,
+                    packageName = context.packageName,
+                    flags = PackageManager.GET_SIGNATURES
                 ).signatures?.map { sig -> sig.toByteArray() } ?: emptyList()
                 @Suppress("DEPRECATION")
                 val incomingCerts = archiveInfo.signatures?.map { sig -> sig.toByteArray() } ?: emptyList()

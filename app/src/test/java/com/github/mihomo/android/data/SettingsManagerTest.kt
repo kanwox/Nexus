@@ -48,12 +48,41 @@ class SettingsManagerTest {
     fun `allowLanPassword fails closed on tampered ciphertext`() {
         val prefs = InMemorySharedPreferences()
         val settings = SettingsManager(prefs, LanPasswordCipher.softwareForTest())
-        settings.allowLanPassword = "secret"
+        assertEquals(LanPasswordReadResult(LanPasswordState.UNSET, ""), settings.readAllowLanPasswordResult())
+
+        assertTrue(settings.saveAllowLanPassword("secret"))
+        assertEquals(LanPasswordReadResult(LanPasswordState.PRESENT, "secret"), settings.readAllowLanPasswordResult())
 
         val valid = prefs.getString(SettingsManager.KEY_ALLOW_LAN_PASSWORD_ENC, null)!!
         prefs.edit().putString(SettingsManager.KEY_ALLOW_LAN_PASSWORD_ENC, valid.dropLast(2) + "AA").apply()
 
         assertEquals("", settings.allowLanPassword)
+        assertEquals(
+            LanPasswordReadResult(LanPasswordState.DECRYPT_FAILED, ""),
+            settings.readAllowLanPasswordResult()
+        )
+    }
+
+    @Test
+    fun `saveAllowLanPassword returns false when cipher encrypt fails without overwriting stored value`() {
+        val prefs = InMemorySharedPreferences()
+        val failingCipher = object : LanPasswordCipher {
+            override fun encrypt(plaintext: String): String = error("keystore unavailable")
+            override fun decrypt(encoded: String): String? = null
+        }
+        val settings = SettingsManager(prefs, failingCipher)
+
+        assertFalse(settings.saveAllowLanPassword("top-secret"))
+        assertNull(prefs.getString(SettingsManager.KEY_ALLOW_LAN_PASSWORD_ENC, null))
+        assertTrue(settings.saveAllowLanPassword("   "))
+    }
+
+    @Test
+    fun `default DNS servers are strictly encrypted DoH without plaintext UDP`() {
+        val primary = SettingsManager.DEFAULT_NAMESERVERS.split(',').map { it.trim() }
+        val fallback = SettingsManager.DEFAULT_FALLBACK_SERVERS.split(',').map { it.trim() }
+        assertTrue(primary.isNotEmpty() && primary.all { it.startsWith("https://") })
+        assertTrue(fallback.isNotEmpty() && fallback.all { it.startsWith("https://") })
     }
 
     @Test

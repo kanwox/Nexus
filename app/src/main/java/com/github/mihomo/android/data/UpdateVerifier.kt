@@ -157,6 +157,33 @@ object UpdateVerifier {
         return currentDigests == incomingDigests
     }
 
+    /**
+     * Verifies signing compatibility between the installed app and an incoming APK archive,
+     * supporting both exact signer equality and APK Signature Scheme v3 key rotation lineage
+     * (`signingCertificateHistory`).
+     *
+     * Multi-signer APKs require exact set equality. Single-signer APKs match when their current
+     * signers match OR when the incoming APK's OS-verified v3 certificate lineage includes the
+     * currently installed signer (alongside its own current signer).
+     */
+    fun signingLineageMatches(
+        installedSigners: List<ByteArray>,
+        incomingSigners: List<ByteArray>,
+        incomingHistory: List<ByteArray>,
+        installedHasMultipleSigners: Boolean = installedSigners.size > 1,
+        incomingHasMultipleSigners: Boolean = incomingSigners.size > 1,
+    ): Boolean {
+        if (installedSigners.isEmpty() || incomingSigners.isEmpty()) return false
+        if (signaturesMatch(installedSigners, incomingSigners)) return true
+        if (installedHasMultipleSigners || incomingHasMultipleSigners || incomingHistory.isEmpty()) {
+            return false
+        }
+        val installedDigests = installedSigners.map { sha256HexOfBytes(it) }.toSet()
+        val incomingDigests = incomingSigners.map { sha256HexOfBytes(it) }.toSet()
+        val historyDigests = incomingHistory.map { sha256HexOfBytes(it) }.toSet()
+        return historyDigests.containsAll(installedDigests) && historyDigests.containsAll(incomingDigests)
+    }
+
     private fun sha256(): MessageDigest = MessageDigest.getInstance("SHA-256")
 
     private fun isHex64(value: String): Boolean =

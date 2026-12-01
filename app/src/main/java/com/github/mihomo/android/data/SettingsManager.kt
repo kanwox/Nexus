@@ -16,6 +16,22 @@ enum class AppFont {
     SYSTEM, IOS
 }
 
+/**
+ * Distinguishes an intentionally unset LAN proxy password from a stored ciphertext that
+ * failed to decrypt (e.g., Android Keystore invalidation), so callers can fail closed
+ * instead of silently opening an unauthenticated LAN proxy.
+ */
+enum class LanPasswordState {
+    UNSET,
+    PRESENT,
+    DECRYPT_FAILED
+}
+
+data class LanPasswordReadResult(
+    val state: LanPasswordState,
+    val password: String
+)
+
 class SettingsManager internal constructor(
     private val prefs: SharedPreferences,
     lanPasswordCipherProvider: () -> LanPasswordCipher = { LanPasswordCipher.defaultFor(prefs) }
@@ -104,19 +120,32 @@ class SettingsManager internal constructor(
      * and removed on first read.
      */
     var allowLanPassword: String
-        get() = readAllowLanPassword()
-        set(value) = writeAllowLanPassword(value)
+        get() = readAllowLanPasswordResult().password
+        set(value) {
+            saveAllowLanPassword(value)
+        }
 
-    private fun readAllowLanPassword(): String {
+    /**
+     * Reads the LAN proxy password while explicitly distinguishing an unset password from a
+     * stored ciphertext that failed to decrypt (e.g., Android Keystore invalidation). Callers
+     * that synthesize core configs must treat [LanPasswordState.DECRYPT_FAILED] fail-closed.
+     */
+    fun readAllowLanPasswordResult(): LanPasswordReadResult {
         val encoded = prefs.getString(KEY_ALLOW_LAN_PASSWORD_ENC, null)
         if (!encoded.isNullOrBlank()) {
-            return lanPasswordCipher.decrypt(encoded) ?: ""
+            val decrypted = runCatching { lanPasswordCipher.decrypt(encoded) }.getOrNull()
+            return if (decrypted == null) {
+                LanPasswordReadResult(LanPasswordState.DECRYPT_FAILED, "")
+            } else {
+                LanPasswordReadResult(LanPasswordState.PRESENT, decrypted)
+            }
         }
-        val legacy = prefs.getString(KEY_ALLOW_LAN_PASSWORD_LEGACY, null) ?: return ""
+        val legacy = prefs.getString(KEY_ALLOW_LAN_PASSWORD_LEGACY, null)
+            ?: return LanPasswordReadResult(LanPasswordState.UNSET, "")
         val clean = ConfigSanitizer.stripControlAndLineBreaks(legacy).trim()
         if (clean.isEmpty()) {
             runCatching { prefs.edit { remove(KEY_ALLOW_LAN_PASSWORD_LEGACY) } }
-            return ""
+            return LanPasswordReadResult(LanPasswordState.UNSET, "")
         }
         runCatching {
             val encrypted = lanPasswordCipher.encrypt(clean)
@@ -125,33 +154,35 @@ class SettingsManager internal constructor(
                 remove(KEY_ALLOW_LAN_PASSWORD_LEGACY)
             }
         }
-        return clean
+        return LanPasswordReadResult(LanPasswordState.PRESENT, clean)
     }
 
-    private fun writeAllowLanPassword(value: String) {
-        val clean = ConfigSanitizer.stripControlAndLineBreaks(value).trim()
+    /**
+     * Encrypts and persists [password] via [LanPasswordCipher], or clears it when blank.
+     *
+     * @return `true` when cleared or encrypted & persisted; `false` when encryption failed so
+     * callers can surface an error and roll back UI state instead of silently ignoring failure.
+     */
+    fun saveAllowLanPassword(password: String): Boolean {
+        val clean = ConfigSanitizer.stripControlAndLineBreaks(password).trim()
         if (clean.isEmpty()) {
             prefs.edit {
                 remove(KEY_ALLOW_LAN_PASSWORD_ENC)
                 remove(KEY_ALLOW_LAN_PASSWORD_LEGACY)
             }
-            return
+            return true
         }
-        val encrypted = runCatching { lanPasswordCipher.encrypt(clean) }.getOrNull() ?: return
+        val encrypted = runCatching { lanPasswordCipher.encrypt(clean) }.getOrNull() ?: return false
         prefs.edit {
             putString(KEY_ALLOW_LAN_PASSWORD_ENC, encrypted)
             remove(KEY_ALLOW_LAN_PASSWORD_LEGACY)
         }
+        return true
     }
 
     var dnsIpv6Enabled: Boolean
         get() = prefs.getBoolean("dns_ipv6_enabled", false)
         set(value) = prefs.edit { putBoolean("dns_ipv6_enabled", value) }
-
-    @Suppress("unused")
-    var dnsCacheEnabled: Boolean
-        get() = prefs.getBoolean("dns_cache_enabled", true)
-        set(value) = prefs.edit { putBoolean("dns_cache_enabled", value) }
 
     var dnsNameservers: String
         get() = prefs.getString("dns_nameservers", DEFAULT_NAMESERVERS) ?: DEFAULT_NAMESERVERS
@@ -172,9 +203,16 @@ class SettingsManager internal constructor(
         set(value) = prefs.edit { putInt("tun_mtu", value.coerceIn(1280, 65535)) }
 
     /**
-     * Kill switch: blocks app traffic whenever the VPN interface is up but the tunnel is not
-     * connected (setBlocking), so a stalled reconnect can never leak real IPs.
+     * Deprecated legacy preference retained only for UI/backup compatibility until Wave 2 cleanup.
+     *
+     * Android Kill Switch ("Block connections without VPN") is enforced exclusively by the OS
+     * Always-on VPN lockdown setting, NOT by `VpnService.Builder.setBlocking` (which only toggles
+     * TUN file descriptor blocking I/O mode). Reading or writing this flag has no runtime effect.
      */
+    @Deprecated(
+        message = "Android Kill Switch is enforced by OS Always-on VPN lockdown settings; " +
+            "this preference has no runtime effect."
+    )
     var killSwitchEnabled: Boolean
         get() = prefs.getBoolean("kill_switch_enabled", true)
         set(value) = prefs.edit { putBoolean("kill_switch_enabled", value) }
@@ -206,8 +244,8 @@ class SettingsManager internal constructor(
         set(value) = prefs.edit { putBoolean("block_third_party_dns", value) }
 
     companion object {
-        const val DEFAULT_NAMESERVERS = "https://223.5.5.5/dns-query, https://doh.pub/dns-query, 223.5.5.5, 119.29.29.29"
-        const val DEFAULT_FALLBACK_SERVERS = "https://1.1.1.1/dns-query, https://8.8.8.8/dns-query, 1.1.1.1, 8.8.8.8"
+        const val DEFAULT_NAMESERVERS = "https://223.5.5.5/dns-query, https://doh.pub/dns-query"
+        const val DEFAULT_FALLBACK_SERVERS = "https://1.1.1.1/dns-query, https://8.8.8.8/dns-query"
 
         /**
          * Reserved scope for selections restored from a backup before any profile was
@@ -470,24 +508,9 @@ class SettingsManager internal constructor(
         get() = prefs.getBoolean("rewrite_enabled", false)
         set(value) = prefs.edit { putBoolean("rewrite_enabled", value) }
 
-    @Suppress("unused")
-    var customScripts: String
-        get() = prefs.getString("custom_scripts", "") ?: ""
-        set(value) = prefs.edit { putString("custom_scripts", value) }
-
-    @Suppress("unused")
-    var customRewrites: String
-        get() = prefs.getString("custom_rewrites", "") ?: ""
-        set(value) = prefs.edit { putString("custom_rewrites", value) }
-
     var showGroupIcons: Boolean
         get() = prefs.getBoolean("show_group_icons", true)
         set(value) = prefs.edit { putBoolean("show_group_icons", value) }
-
-    @Suppress("unused")
-    var nodeCardSize: String
-        get() = prefs.getString("node_card_size", "STANDARD") ?: "STANDARD"
-        set(value) = prefs.edit { putString("node_card_size", value) }
 
     var nodeColumns: Int
         get() = prefs.getInt("node_columns", 1)

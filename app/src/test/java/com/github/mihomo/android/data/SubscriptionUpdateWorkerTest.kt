@@ -74,11 +74,11 @@ class SubscriptionUpdateWorkerTest {
         )
         assertEquals(
             SubscriptionUpdateWorker.FailureKind.PERMANENT,
-            SubscriptionUpdateWorker.classifyFailure(UnknownHostException("不允许的主机名：localhost"))
+            SubscriptionUpdateWorker.classifyFailure(SsrfBlockedDnsException("blocked host"))
         )
         assertEquals(
-            SubscriptionUpdateWorker.FailureKind.PERMANENT,
-            SubscriptionUpdateWorker.classifyFailure(UnknownHostException("解析到不允许的 IP 地址：127.0.0.1"))
+            SubscriptionUpdateWorker.FailureKind.TRANSIENT,
+            SubscriptionUpdateWorker.classifyFailure(UnknownHostException("temporary dns error"))
         )
 
         assertEquals(
@@ -162,6 +162,42 @@ class SubscriptionUpdateWorkerTest {
         assertEquals(
             ListenableWorker.Result.failure(),
             SubscriptionUpdateWorker.runUpdatePass(permanentOnlyDeps)
+        )
+
+        // Exceeding MAX_RETRY_ATTEMPTS turns transient errors into failure to avoid infinite retries
+        assertEquals(
+            ListenableWorker.Result.failure(),
+            SubscriptionUpdateWorker.runUpdatePass(
+                mixedDeps,
+                runAttemptCount = SubscriptionUpdateWorker.MAX_RETRY_ATTEMPTS
+            )
+        )
+    }
+
+    @Test
+    fun `hasAutoUpdateProfiles and check interval enforce demand-driven scheduling`() {
+        assertEquals(
+            SubscriptionUpdateWorker.MIN_INTERVAL_MINUTES.toLong(),
+            SubscriptionUpdateWorker.CHECK_INTERVAL_MINUTES
+        )
+        assertEquals(false, SubscriptionUpdateWorker.hasAutoUpdateProfiles(emptyList()))
+        assertEquals(
+            false,
+            SubscriptionUpdateWorker.hasAutoUpdateProfiles(
+                listOf(testProfile(id = "local", url = null, autoUpdate = true))
+            )
+        )
+        assertEquals(
+            false,
+            SubscriptionUpdateWorker.hasAutoUpdateProfiles(
+                listOf(testProfile(id = "disabled", autoUpdate = false))
+            )
+        )
+        assertEquals(
+            true,
+            SubscriptionUpdateWorker.hasAutoUpdateProfiles(
+                listOf(testProfile(id = "enabled", autoUpdate = true))
+            )
         )
     }
 
