@@ -26,20 +26,26 @@ concurrency:
 
 jobs:
   # The quality gates run on every push, pull request, and merge group. This job
-  # has NO write permission: it must never be able to publish anything.
+  # has NO contents write permission: it must never be able to publish anything.
   quality:
     name: Quality Gates
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
+      security-events: write
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: "21"
           distribution: "temurin"
@@ -47,7 +53,7 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
-          # AGP 9.4.1 targets build-tools 37.0.0 and compileSdk 37.
+          # Compose BOM 2026.09.00 targets build-tools 37.0.0 and compileSdk 37.
           #
           # NOTE the platform package id: from API 37 onwards the Android SDK uses
           # MINOR VERSIONED package names, so the platform is "platforms;android-37.0",
@@ -57,7 +63,10 @@ jobs:
           packages: "platform-tools platforms;android-37.0 build-tools;37.0.0"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@da187c8e6ffbd3802e00f2477aa5a822b25f2dda # v4.4.4
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          # Use the 100% open-source MIT-licensed actions/cache wrapper.
+          cache-provider: basic
 
       # The repository tracks gradlew with the executable bit set (mode 100755), but a
       # checkout on a filesystem that does not preserve it (or a commit that accidentally
@@ -71,29 +80,32 @@ jobs:
           java -version
           ./gradlew --version
 
-      # All gates must stay green; matches the local verification suite.
-      # AGP 9.4.1 uses built-in Kotlin (without org.jetbrains.kotlin.android), so
-      # Detekt 1.23.8 registers `:app:detekt` rather than variant `detektDebug`.
-      - name: Static analysis (Detekt)
-        run: ./gradlew detekt --stacktrace
+      # Run all quality gates in a single Gradle invocation to avoid repeating
+      # configuration overhead and report every failure together via --continue.
+      - name: Run quality gates
+        run: ./gradlew detekt testDebugUnitTest lintDebug checkUiTokens compileDebugAndroidTestKotlin --continue --stacktrace
 
-      - name: Unit tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Upload Detekt SARIF
+        if: always() && hashFiles('app/build/reports/detekt/detekt.sarif') != ''
+        continue-on-error: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: app/build/reports/detekt/detekt.sarif
+          category: detekt
 
-      - name: Android lint
-        run: ./gradlew lintDebug --stacktrace
+      - name: Upload Android Lint SARIF
+        if: always() && hashFiles('app/build/reports/lint-results-debug.sarif') != ''
+        continue-on-error: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: app/build/reports/lint-results-debug.sarif
+          category: android-lint
 
-      - name: UI token guard
-        run: ./gradlew checkUiTokens --stacktrace
-
-      - name: Compile AndroidTest sources
-        run: ./gradlew compileDebugAndroidTestKotlin --stacktrace
-
-  # Only runs after the quality gates passed, and only for a release-worthy ref.
+  # Runs after quality gates pass on main (Workflow Artifact only) and v* tags (GitHub Release).
   release:
     name: Build Android APK
     needs: quality
-    if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
+    if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -101,10 +113,15 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
 
       - name: Set up JDK 21
-        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: "21"
           distribution: "temurin"
@@ -117,44 +134,30 @@ jobs:
           packages: "platform-tools platforms;android-37.0 build-tools;37.0.0"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@da187c8e6ffbd3802e00f2477aa5a822b25f2dda # v4.4.4
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
 
       # See the note in the quality job: a lost executable bit makes ./gradlew fail with
       # "Permission denied" (exit code 126).
       - name: Ensure gradlew is executable
         run: chmod +x gradlew
 
-      - name: Build Release APK
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
-
-      - name: Prepare APK Output
-        run: |
-          mkdir -p build_output
-          # A missing release APK must fail the build. The previous fallback copied
-          # the DEBUG apk into the release slot, which published an unsigned-by-release
-          # artifact under a "release" name without any error.
-          if [ ! -f app/build/outputs/apk/release/app-release.apk ]; then
-            echo "::error::Release APK was not produced"
-            exit 1
-          fi
-          cp app/build/outputs/apk/release/app-release.apk build_output/Nexus-arm64-v8a-release.apk
-          # Publish a checksum so a user can verify the downloaded artifact.
-          sha256sum build_output/*.apk > build_output/SHA256SUMS
-          ls -lh build_output
-
-      - name: Upload APK as Workflow Artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: Nexus-arm64-v8a-apk
-          path: build_output/*
-
-      - name: Extract App Version
+      - name: Extract and Validate App Version
         id: get_version
         run: |
           VERSION_NAME=$(grep -o 'versionName = "[^"]*"' app/build.gradle.kts | cut -d'"' -f2)
+          if [ -z "$VERSION_NAME" ]; then
+            echo "::error::Failed to extract versionName from app/build.gradle.kts"
+            exit 1
+          fi
           echo "VERSION_NAME=$VERSION_NAME" >> "$GITHUB_ENV"
-          if [[ "${{ github.ref }}" == refs/tags/* ]]; then
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             TAG="${{ github.ref_name }}"
+            if [ "v${VERSION_NAME}" != "$TAG" ]; then
+              echo "::error::Release tag ($TAG) does not match app/build.gradle.kts versionName (v${VERSION_NAME})"
+              exit 1
+            fi
           else
             TAG="v${VERSION_NAME}"
           fi
@@ -167,32 +170,62 @@ jobs:
             echo "RELEASE_IS_PRERELEASE=false" >> "$GITHUB_ENV"
           fi
 
+      - name: Build Release APK
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      - name: Prepare and Verify APK Output
+        run: |
+          mkdir -p build_output
+          # A missing release APK must fail the build. The previous fallback copied
+          # the DEBUG apk into the release slot, which published an unsigned-by-release
+          # artifact under a "release" name without any error.
+          if [ ! -f app/build/outputs/apk/release/app-release.apk ]; then
+            echo "::error::Release APK was not produced"
+            exit 1
+          fi
+          cp app/build/outputs/apk/release/app-release.apk build_output/Nexus-arm64-v8a-release.apk
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs build_output/Nexus-arm64-v8a-release.apk
+          # Write bare filename checksums so `sha256sum -c SHA256SUMS` works in the download directory.
+          (cd build_output && sha256sum Nexus-arm64-v8a-release.apk > SHA256SUMS)
+          ls -lh build_output
+          cat build_output/SHA256SUMS
+
+      - name: Upload APK as Workflow Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Nexus-arm64-v8a-apk
+          path: |
+            build_output/Nexus-arm64-v8a-release.apk
+            build_output/SHA256SUMS
+
       # Release notes live in CHANGELOG.md (Keep a Changelog format). The workflow extracts
       # the section matching the current versionName literally so dots are never wildcards.
       - name: Extract Release Notes
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          mkdir -p build_output
           awk -v ver="$VERSION_NAME" '
             index($0, "## [" ver "]") == 1 { in_section = 1; next }
             in_section && index($0, "## [") == 1 { exit }
             in_section { print }
-          ' CHANGELOG.md > build_output/release-notes.md
-          if [ ! -s build_output/release-notes.md ]; then
-            printf 'See CHANGELOG.md for the full release history.\n' > build_output/release-notes.md
+          ' CHANGELOG.md > "${RUNNER_TEMP}/release-notes.md"
+          if [ ! -s "${RUNNER_TEMP}/release-notes.md" ]; then
+            printf 'See CHANGELOG.md for the full release history.\n' > "${RUNNER_TEMP}/release-notes.md"
           fi
-          cat build_output/release-notes.md
+          cat "${RUNNER_TEMP}/release-notes.md"
 
-      # Publishes the APK as a GitHub release for the version tag. Tags with a pre-release
-      # marker (v1.0.4-Alpha.1, v1.0.1-Beta.2, v2.0.0-RC1, …) are marked as pre-releases.
+      # Publishes the APK as a GitHub release strictly for v* tags (`main` pushes only
+      # produce a Workflow Artifact and never overwrite an existing release).
       - name: Publish Automatic Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
-        if: startsWith(github.ref, 'refs/tags/') || github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        if: startsWith(github.ref, 'refs/tags/v')
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_TITLE }}
-          body_path: build_output/release-notes.md
+          body_path: ${{ runner.temp }}/release-notes.md
           draft: false
           prerelease: ${{ env.RELEASE_IS_PRERELEASE == 'true' }}
-          files: build_output/*
+          files: |
+            build_output/Nexus-arm64-v8a-release.apk
+            build_output/SHA256SUMS
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

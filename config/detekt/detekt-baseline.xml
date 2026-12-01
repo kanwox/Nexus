@@ -1,0 +1,67 @@
+<?xml version="1.0" ?>
+<SmellBaseline>
+  <ManuallySuppressedIssues/>
+  <CurrentIssues>
+    <ID>TooGenericExceptionCaught:BackupManager.kt$e: Exception</ID>
+    <ID>TooGenericExceptionCaught:BootReceiver.kt$BootReceiver$t: Throwable</ID>
+    <ID>TooGenericExceptionCaught:Bridge.kt$Bridge$e: Throwable</ID>
+    <ID>TooGenericExceptionCaught:ClashCore.kt$ClashCore$e: Throwable</ID>
+    <ID>TooGenericExceptionCaught:ClashCore.kt$e: Throwable</ID>
+    <ID>TooGenericExceptionCaught:ConfigManager.kt$ConfigManager$t: Throwable</ID>
+    <ID>TooGenericExceptionCaught:ConfigManager.kt$t: Throwable</ID>
+    <ID>TooGenericExceptionCaught:ConfigScriptEngine.kt$ConfigScriptEngine$e: Throwable</ID>
+    <ID>TooGenericExceptionCaught:ConfigValidation.kt$ConfigValidation$t: Throwable</ID>
+    <ID>TooGenericExceptionCaught:DiagnosticsExporter.kt$DiagnosticsExporter$e: Exception</ID>
+    <ID>TooGenericExceptionCaught:LogsScreen.kt$err: Exception</ID>
+    <ID>TooGenericExceptionCaught:MainAppBackupDialogs.kt$e: Exception</ID>
+    <ID>TooGenericExceptionCaught:MihomoApi.kt$MihomoApi$e: Exception</ID>
+    <ID>TooGenericExceptionCaught:MihomoApplication.kt$MihomoApplication$e: Throwable</ID>
+    <ID>TooGenericExceptionCaught:MihomoVpnService.kt$MihomoVpnService$e: Throwable</ID>
+    <ID>TooGenericExceptionCaught:MihomoVpnService.kt$MihomoVpnService$t: Throwable</ID>
+    <ID>TooGenericExceptionCaught:MihomoVpnService.kt$t: Throwable</ID>
+    <ID>TooGenericExceptionCaught:ProfileParser.kt$ProfileParser$e: Exception</ID>
+    <ID>TooGenericExceptionCaught:ProfileParser.kt$e: Exception</ID>
+    <ID>TooGenericExceptionCaught:ProfileStore.kt$ProfileStore$err: Throwable</ID>
+    <ID>TooGenericExceptionCaught:ProxiesSpeedTestEngine.kt$ProxiesSpeedTestEngine$e: Exception</ID>
+    <ID>TooGenericExceptionCaught:ProxiesViewModel.kt$ProxiesViewModel$e: Exception</ID>
+    <ID>TooGenericExceptionCaught:ScriptManager.kt$ScriptManager$e: Exception</ID>
+    <ID>TooGenericExceptionCaught:ScriptsScreen.kt$e: Exception</ID>
+    <ID>UnnecessarySafeCall:ConfigManager.kt$activeProfile?.dnsServersOverride</ID>
+    <ID>UnnecessarySafeCall:ConfigManager.kt$activeProfile?.hostsEntries</ID>
+    <ID>UnnecessarySafeCall:ConfigManager.kt$activeProfile?.name</ID>
+    <ID>UnnecessarySafeCall:ConfigManager.kt$activeProfile?.prependRules</ID>
+    <ID>UnnecessarySafeCall:DnsScreen.kt$activeDetailRecord?.let { rec -&gt; DnsRecordDetailSheet( record = rec, lang = lang, timeFormat = timeFormat, onCopyText = { text -&gt; copyToClipboard(text) }, onDismiss = { activeDetailRecordId = null } ) }</ID>
+    <ID>UseOrEmpty:BackupManager.kt$script.url.takeIf { it.isNotBlank() }?.let { candidate -&gt; BackupManager.sanitizeRestoredUrl(candidate, allowPrivateHosts) ?: run { failures += "脚本「${script.name}」的远程地址不安全，已忽略该地址" null } } ?: ""</ID>
+    <ID>UseOrEmpty:ClashCore.kt$ClashCore$profileId ?: ""</ID>
+    <ID>UseOrEmpty:ConfigScriptSupport.kt$ConfigScriptSupport$key?.toString() ?: ""</ID>
+    <ID>UseOrEmpty:LogsScreen.kt$err.message ?: ""</ID>
+    <ID>UseOrEmpty:MihomoApi.kt$ApiController$state?.secret ?: ""</ID>
+    <ID>UseOrEmpty:ProfileParser.kt$finalProxies.firstOrNull()?.name ?: ""</ID>
+    <ID>UseOrEmpty:ProfileParser.kt$groupMap.values.firstOrNull { !it.hidden }?.now ?: groupMap.values.firstOrNull()?.now ?: ""</ID>
+    <ID>UseOrEmpty:ProfileParser.kt$proxies.firstOrNull()?.name ?: ""</ID>
+    <ID>UseOrEmpty:ProfileParser.kt$state.groupMap.values.firstOrNull { !it.hidden }?.now ?: state.groupMap.values.firstOrNull()?.now ?: ""</ID>
+    <ID>UseOrEmpty:ProfileStore.kt$ProfileStore$dir.listFiles { f -&gt; f.extension == "yaml" } ?: emptyArray()</ID>
+    <ID>UseOrEmpty:ProfileStore.kt$ProfileStore$getProfilesDir(context).listFiles { f -&gt; f.extension == "yaml" } ?: emptyArray()</ID>
+    <ID>UseOrEmpty:ProfilesScreen.kt$result.exceptionOrNull()?.message ?: ""</ID>
+    <ID>UseOrEmpty:ProfilesScreen.kt$target.url ?: ""</ID>
+    <ID>UseOrEmpty:ProxiesViewModel.kt$ProxiesViewModel$active?.id ?: ""</ID>
+    <ID>UseOrEmpty:ProxiesViewModel.kt$ProxiesViewModel$profileId ?: selectedProfileIdStore ?: ""</ID>
+    <ID>UseOrEmpty:ProxiesViewModel.kt$ProxiesViewModel$res.exceptionOrNull()?.message ?: ""</ID>
+    <ID>UseOrEmpty:ProxiesViewModel.kt$ProxiesViewModel$selectedNodes[group] ?: cacheStore.readLiveGroupSnapshot(group)?.now ?: parsedProfile.groups[group]?.now ?: ""</ID>
+    <ID>UseOrEmpty:ProxiesViewModel.kt$ProxiesViewModel$selectedProfileId ?: ""</ID>
+    <ID>UseOrEmpty:ProxiesViewModel.kt$ProxiesViewModel$settings.selectedProfileId ?: ""</ID>
+    <ID>UseOrEmpty:ProxiesViewModel.kt$group?.now ?: ""</ID>
+    <ID>UseOrEmpty:ScriptsScreen.kt$ScriptsListController$res.exceptionOrNull()?.message ?: ""</ID>
+    <ID>UseOrEmpty:ScriptsScreen.kt$e.message ?: ""</ID>
+    <ID>UseOrEmpty:ScriptsScreen.kt$res.exceptionOrNull()?.message ?: ""</ID>
+    <ID>UseOrEmpty:ScriptsScreen.kt$saveContext.existingScript?.pattern ?: ""</ID>
+    <ID>UseOrEmpty:ScriptsScreen.kt$saveContext.existingScript?.url ?: ""</ID>
+    <ID>UseOrEmpty:SettingsManager.kt$SettingsManager$lanPasswordCipher.decrypt(encoded) ?: ""</ID>
+    <ID>UseOrEmpty:SettingsManager.kt$SettingsManager$prefs.getString("custom_rewrites", "") ?: ""</ID>
+    <ID>UseOrEmpty:SettingsManager.kt$SettingsManager$prefs.getString("custom_scripts", "") ?: ""</ID>
+    <ID>UseOrEmpty:ThrottledPublisher.kt$ThrottledPublisher.Companion$System.getProperty("java.class.path") ?: ""</ID>
+    <ID>UseOrEmpty:UpdateChecker.kt$UpdateChecker$obj["body"]?.jsonPrimitive?.content ?: ""</ID>
+    <ID>UseOrEmpty:UpdateChecker.kt$UpdateChecker$obj["html_url"]?.jsonPrimitive?.content ?: ""</ID>
+    <ID>UseOrEmpty:UpdateChecker.kt$UpdateChecker$obj["tag_name"]?.jsonPrimitive?.content ?: ""</ID>
+  </CurrentIssues>
+</SmellBaseline>

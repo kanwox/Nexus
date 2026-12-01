@@ -15,9 +15,10 @@
 
 ## 构建
 
-需要预装 Android SDK **Platform 37**、**Build-Tools 37.0.0** 与 **Platform-Tools**。
+需要预装 JDK **21** 以及 Android SDK **`platforms;android-37.0`**（API 37 起平台包名带次版本号，并非 `platforms;android-37`）、**`build-tools;37.0.0`** 与 **`platform-tools`**。
 AGP 的自动 SDK 下载已关闭（`android.builder.sdkDownload=false`），缺少组件时会直接给出明确错误，
 而不是在配置阶段联网拉取 SDK 清单（CI 上曾因此出现 `IO exception while downloading manifest`）。
+本地构建默认优先使用阿里云镜像加速，海外环境可通过 `-PuseChinaMirrors=false` 关闭。
 
 ```bash
 # Debug APK
@@ -29,29 +30,32 @@ AGP 的自动 SDK 下载已关闭（`android.builder.sdkDownload=false`），缺
 
 ### 工具链
 
+版本统一收敛在 [`gradle/libs.versions.toml`](gradle/libs.versions.toml)：
+
 | 组件 | 版本 |
 | :--- | :--- |
-| Gradle | 9.8.2 |
-| Android Gradle Plugin | 9.4.1 |
-| Kotlin | 2.4.21 |
-| Compose | 1.12.1（Material3 1.4.0） |
+| Gradle | 9.9.3 |
+| Android Gradle Plugin | 9.5.3 |
+| Kotlin | 2.4.21（JVM Target 17） |
+| Compose BOM | 2026.09.00（UI 1.12.1 / Material3 1.4.0） |
 | minSdk / targetSdk / compileSdk | 26 / 37 / 37 |
 | OkHttp | 5.5.1 |
 
 ## 质量门禁
 
-与 CI 保持一致，提交前建议执行：
+与 CI（`.github/workflows/build.yml`）保持一致，提交前建议执行完整门禁：
 
 ```bash
-./gradlew testDebugUnitTest detekt lintDebug checkUiTokens
+./gradlew detekt testDebugUnitTest lintDebug checkUiTokens compileDebugAndroidTestKotlin
 ```
 
+- `detekt`：静态分析（`config/detekt/detekt.yml` + `detekt-baseline.xml`），已绑定 `debugCompileClasspath` 与 `android.bootClasspath` 启用 Type Resolution，并包含禁用 Material 控件/普通圆角的 `ForbiddenImport`
 - `testDebugUnitTest`：配置合成、YAML 安全、URL 校验、日志/请求仓库、颜色对比度等纯 JVM 单测
-- `detekt`：静态分析（`config/detekt/detekt.yml`），包含禁用 Material 控件/普通圆角的 `ForbiddenImport`
-- `lintDebug`：Android Lint（CI 会拦截 error 级问题）
-- `checkUiTokens`：禁止业务 UI 新增裸 `fontSize` / `lineHeight` / `letterSpacing` / `Color(0x…)` /
-  具名 Compose 颜色（`UI_GUIDELINES.md` §3）。该检查覆盖整个源码树（仅排除 `ui/theme/`），
+- `lintDebug`：Android Lint（生成 SARIF 报告，CI 会拦截 error 级问题）
+- `checkUiTokens`：可缓存任务（`@CacheableTask`），禁止业务 UI 新增裸 `fontSize` / `lineHeight` / `letterSpacing` / `Color(0x…)` /
+  具名 Compose 颜色（`UI_GUIDELINES.md` §3）。该检查覆盖 `app/src/main/java/com/github/mihomo/android` 源码树（排除 `**/theme/**`），
   并已挂到 `preBuild`，任何一次构建都会执行。
+- `compileDebugAndroidTestKotlin`：验证 instrumentation 测试源码编译通过
 
 ## 目录结构
 

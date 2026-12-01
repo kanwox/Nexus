@@ -20,7 +20,6 @@
 }
 -keep class com.github.kr328.clash.common.Global { *; }
 -keep class com.github.kr328.clash.core.bridge.** { *; }
--keep interface com.github.kr328.clash.core.bridge.** { *; }
 
 # JNI callback interfaces
 -keep class * implements com.github.kr328.clash.core.bridge.TunInterface { *; }
@@ -29,7 +28,6 @@
 
 # QuickJS JNI engine (quickjs-kt; JNI-registered natives and JS-facing bindings)
 -keep class com.dokar.quickjs.** { *; }
--dontwarn com.dokar.quickjs.**
 
 # The gomobile bridge (libbridge.so) resolves kotlinx/coroutines/CompletableDeferred and
 # calls complete/completeExceptionally via JNIEnv->GetMethodID. Keep only that contract
@@ -46,13 +44,13 @@
 # ---------------------------------------------------------------------------
 # Data Models & Serialization (kotlinx.serialization)
 # ---------------------------------------------------------------------------
+# kotlinx-serialization-core ships its own conditional consumer rules for
+# @Serializable classes and unnamed Companion objects; keep only project
+# generated serializers explicitly without a global `class * { *** Companion; }`.
 -dontnote kotlinx.serialization.**
 
 -keep,includedescriptorclasses class com.github.mihomo.android.**$$serializer { *; }
 -keep,includedescriptorclasses class com.github.kr328.clash.core.**$$serializer { *; }
--keepclassmembers class * {
-    *** Companion;
-}
 -keepclasseswithmembers class * {
     kotlinx.serialization.KSerializer serializer(...);
 }
@@ -60,12 +58,14 @@
 # ---------------------------------------------------------------------------
 # Third-Party Libraries
 # ---------------------------------------------------------------------------
-# SnakeYAML / OkHttp / Okio / SLF4J / kotlinx-coroutines
--dontwarn org.yaml.snakeyaml.**
--dontwarn okhttp3.**
--dontwarn okio.**
--dontwarn org.slf4j.**
--dontwarn kotlinx.coroutines.**
+# Narrowly suppress only genuine optional JVM-only missing references reported by R8
+# (verified against assembleRelease; avoid broad package-wide -dontwarn).
+# SnakeYAML optionally inspects JavaBeans descriptors when available on desktop JVM.
+-dontwarn java.beans.BeanInfo
+-dontwarn java.beans.FeatureDescriptor
+-dontwarn java.beans.IntrospectionException
+-dontwarn java.beans.Introspector
+-dontwarn java.beans.PropertyDescriptor
 
 # WorkManager pulls in Room (WorkDatabase). Room's consumer rule only keeps the
 # database classes; in R8 full mode the no-arg constructor of the generated

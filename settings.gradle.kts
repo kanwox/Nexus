@@ -1,13 +1,17 @@
 pluginManagement {
     // Aliyun is a useful accelerator for local builds in mainland China, but it is an extra
-    // network hop (and occasionally stale/slow) on GitHub runners. CI therefore resolves from
-    // the official repositories only; local builds keep the mirrors.
+    // network hop (and occasionally stale/slow) on GitHub runners or overseas machines. CI
+    // resolves from the official repositories only; local builds default to mirrors and can
+    // opt out with `-PuseChinaMirrors=false`.
     //
     // The mirrors come FIRST on purpose: Gradle tries the repositories in order and fails
     // the whole resolution on the first unreachable host instead of falling through to the
     // next one. With google() first, a build that needs a not-yet-cached artifact dies on
     // dl.google.com even though the mirror has it.
-    val useChinaMirrors = System.getenv("CI").isNullOrBlank()
+    val isCi = providers.environmentVariable("CI").map { it.isNotBlank() }.getOrElse(false)
+    val useChinaMirrors = providers.gradleProperty("useChinaMirrors")
+        .map { it.toBooleanStrictOrNull() ?: true }
+        .getOrElse(!isCi)
     repositories {
         if (useChinaMirrors) {
             maven { url = uri("https://maven.aliyun.com/repository/public") }
@@ -24,7 +28,10 @@ plugins {
 }
 
 dependencyResolutionManagement {
-    val useChinaMirrors = System.getenv("CI").isNullOrBlank()
+    val isCi = providers.environmentVariable("CI").map { it.isNotBlank() }.getOrElse(false)
+    val useChinaMirrors = providers.gradleProperty("useChinaMirrors")
+        .map { it.toBooleanStrictOrNull() ?: true }
+        .getOrElse(!isCi)
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
         if (useChinaMirrors) {
