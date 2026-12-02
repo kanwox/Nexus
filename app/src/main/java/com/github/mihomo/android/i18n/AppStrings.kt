@@ -1539,7 +1539,6 @@ object AppStrings {
         "dns_flush_fakeip" to "清空 Fake-IP 缓存",
         "dns_flush_done" to "缓存已清空",
         "proxies_search_placeholder" to "搜索节点或分组",
-        "proxies_filter_available_only" to "仅看可用",
         "qr_camera_unavailable" to "当前设备无可用后置摄像头",
     )
 
@@ -1631,7 +1630,6 @@ object AppStrings {
         "dns_flush_fakeip" to "Flush Fake-IP cache",
         "dns_flush_done" to "Cache flushed",
         "proxies_search_placeholder" to "Search nodes or groups",
-        "proxies_filter_available_only" to "Available only",
         "qr_camera_unavailable" to "No rear camera available on this device",
     )
 
@@ -1723,7 +1721,6 @@ object AppStrings {
         "dns_flush_fakeip" to "Очистить кэш Fake-IP",
         "dns_flush_done" to "Кэш очищен",
         "proxies_search_placeholder" to "Поиск узлов и групп",
-        "proxies_filter_available_only" to "Только доступные",
         "qr_camera_unavailable" to "На устройстве нет доступной основной камеры",
     )
 

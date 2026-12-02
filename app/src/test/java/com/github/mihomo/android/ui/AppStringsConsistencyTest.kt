@@ -88,7 +88,6 @@ class AppStringsConsistencyTest {
             "dns_flush_fakeip",
             "dns_flush_done",
             "proxies_search_placeholder",
-            "proxies_filter_available_only",
             "qr_camera_unavailable"
         )
         for (key in requiredKeys) {

@@ -274,23 +274,13 @@ internal fun sortIndexedProxies(
 
 internal fun filterIndexedProxies(
     indexed: List<IndexedProxy>,
-    query: String,
-    availableOnly: Boolean,
-    delayCache: Map<String, SpeedTestState> = emptyMap(),
-    groupName: String = ""
+    query: String
 ): List<IndexedProxy> {
     val cleanQuery = query.trim()
-    if (cleanQuery.isEmpty() && !availableOnly) return indexed
+    if (cleanQuery.isEmpty()) return indexed
     return indexed.filter { item ->
-        val matchesQuery = cleanQuery.isEmpty() ||
-            item.proxy.name.contains(cleanQuery, ignoreCase = true) ||
+        item.proxy.name.contains(cleanQuery, ignoreCase = true) ||
             item.proxy.type.contains(cleanQuery, ignoreCase = true)
-        if (!matchesQuery) return@filter false
-        if (!availableOnly) return@filter true
-        if (item.proxy.name.equals("DIRECT", ignoreCase = true)) return@filter true
-        val state = delayCache["$groupName:${item.proxy.name}"] ?: delayCache[item.proxy.name]
-        val d = state?.toLegacyDelay() ?: item.proxy.delay
-        d in 1..65534
     }
 }
 
@@ -352,7 +342,6 @@ fun ProxiesScreen(
     var showOptionsMenu by remember { mutableStateOf(false) }
     var nodeDetailTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
-    var availableOnly by rememberSaveable { mutableStateOf(false) }
 
     val isListMode = display.currentViewMode == "LIST"
     val visibleGroups = remember(state.groups, state.groupMap) {
@@ -385,11 +374,6 @@ fun ProxiesScreen(
         ProxiesQuickFilterBar(
             searchQuery = searchQuery,
             onSearchQueryChange = { next -> searchQuery = next },
-            availableOnly = availableOnly,
-            onToggleAvailableOnly = {
-                haptic.selection()
-                availableOnly = !availableOnly
-            },
             lang = lang
         )
         val bodyModifier = Modifier.fillMaxWidth().weight(1f)
@@ -397,7 +381,6 @@ fun ProxiesScreen(
             ProxiesTabsModeContent(
                 visibleGroups, state, display, callbacks, scrollState, haptic, reduceMotion, lang,
                 searchQuery = searchQuery,
-                availableOnly = availableOnly,
                 onLongPressNode = { groupName, nodeName -> nodeDetailTarget = groupName to nodeName },
                 modifier = bodyModifier
             )
@@ -405,7 +388,6 @@ fun ProxiesScreen(
             ProxiesListModeContent(
                 visibleGroups, state, display, callbacks, scrollState, haptic, reduceMotion, lang,
                 searchQuery = searchQuery,
-                availableOnly = availableOnly,
                 onLongPressNode = { groupName, nodeName -> nodeDetailTarget = groupName to nodeName },
                 modifier = bodyModifier
             )
@@ -460,61 +442,17 @@ private fun ProxiesScreenHeader(
 private fun ProxiesQuickFilterBar(
     searchQuery: String,
     onSearchQueryChange: (String) -> Unit,
-    availableOnly: Boolean,
-    onToggleAvailableOnly: () -> Unit,
     lang: String
 ) {
-    val chipShape = RoundedCornerShape(LoonRadii.control)
-    Row(
+    CupertinoSearchBar(
+        value = searchQuery,
+        onValueChange = onSearchQueryChange,
+        placeholder = AppStrings.get("proxies_search_placeholder", lang),
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp)
-            .padding(bottom = 10.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        CupertinoSearchBar(
-            value = searchQuery,
-            onValueChange = onSearchQueryChange,
-            placeholder = AppStrings.get("proxies_search_placeholder", lang),
-            modifier = Modifier.weight(1f)
-        )
-        Surface(
-            modifier = Modifier
-                .heightIn(min = LoonSizes.touchTargetMin)
-                .clip(chipShape)
-                .border(
-                    width = 0.5.dp,
-                    color = if (availableOnly) IosBlue else LoonCardBorder,
-                    shape = chipShape
-                )
-                .iosPressable(
-                    pressedScale = 0.96f,
-                    focusShape = chipShape,
-                    onClick = onToggleAvailableOnly
-                )
-                .semantics {
-                    role = Role.Checkbox
-                    selected = availableOnly
-                },
-            shape = chipShape,
-            color = if (availableOnly) IosBlue else LoonCard
-        ) {
-            Box(
-                modifier = Modifier.padding(horizontal = 12.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = AppStrings.get("proxies_filter_available_only", lang),
-                    color = if (availableOnly) LoonOnAccent else LoonTextPrimary,
-                    style = LoonTextStyles.callout().copy(
-                        fontWeight = if (availableOnly) FontWeight.SemiBold else FontWeight.Medium
-                    ),
-                    maxLines = 1
-                )
-            }
-        }
-    }
+            .padding(bottom = 10.dp)
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -621,7 +559,6 @@ private fun ProxiesTabsModeContent(
     reduceMotion: Boolean,
     lang: String,
     searchQuery: String,
-    availableOnly: Boolean,
     onLongPressNode: (String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -678,7 +615,6 @@ private fun ProxiesTabsModeContent(
                 reduceMotion = reduceMotion,
                 lang = lang,
                 searchQuery = searchQuery,
-                availableOnly = availableOnly,
                 onLongPressNode = onLongPressNode
             )
         }
@@ -776,12 +712,11 @@ private fun ProxiesTabGroupPage(
     haptic: IosHapticHelper,
     lang: String,
     searchQuery: String,
-    availableOnly: Boolean,
     onLongPressNode: (String, String) -> Unit
 ) {
     val targetGroup = if (targetGroupName == state.selectedGroupName) state.currentGroup else state.groupMap[targetGroupName]
     val rawProxies = targetGroup?.proxies.orEmpty()
-    val proxies by remember(rawProxies, display.nodeSortMode, targetGroupName, state.delayCache, searchQuery, availableOnly) {
+    val proxies by remember(rawProxies, display.nodeSortMode, targetGroupName, state.delayCache, searchQuery) {
         derivedStateOf {
             val sorted = if (display.nodeSortMode == "DELAY") {
                 val scopedDelays = HashMap<String, SpeedTestState>(rawProxies.size * 2)
@@ -794,7 +729,7 @@ private fun ProxiesTabGroupPage(
             } else {
                 sortIndexedProxies(rawProxies, display.nodeSortMode, emptyMap(), targetGroupName)
             }
-            filterIndexedProxies(sorted, searchQuery, availableOnly, state.delayCache, targetGroupName)
+            filterIndexedProxies(sorted, searchQuery)
         }
     }
     val groupState = if (targetGroupName.isNotBlank()) {
@@ -804,7 +739,7 @@ private fun ProxiesTabGroupPage(
     if (proxies.isEmpty()) {
         val emptyKey = when {
             visibleGroups.isEmpty() -> "proxies_empty_no_groups"
-            searchQuery.isNotBlank() || availableOnly -> "no_nodes_matched"
+            searchQuery.isNotBlank() -> "no_nodes_matched"
             else -> "proxies_empty_group"
         }
         IosEmptyProxiesPlaceholder(message = AppStrings.get(emptyKey, lang))
@@ -844,7 +779,6 @@ private fun ProxiesTabsAnimatedArea(
     reduceMotion: Boolean,
     lang: String,
     searchQuery: String,
-    availableOnly: Boolean,
     onLongPressNode: (String, String) -> Unit
 ) {
     AnimatedContent(
@@ -870,7 +804,7 @@ private fun ProxiesTabsAnimatedArea(
     ) { targetGroupName ->
         ProxiesTabGroupPage(
             targetGroupName, visibleGroups, state, display, callbacks, scrollState, haptic, lang,
-            searchQuery, availableOnly, onLongPressNode
+            searchQuery, onLongPressNode
         )
     }
 }
@@ -938,7 +872,6 @@ private fun ProxiesListModeContent(
     reduceMotion: Boolean,
     lang: String,
     searchQuery: String,
-    availableOnly: Boolean,
     onLongPressNode: (String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -953,7 +886,6 @@ private fun ProxiesListModeContent(
                 display.nodeSortMode,
                 cols,
                 searchQuery,
-                availableOnly,
                 state.delayCache
             ) {
                 derivedStateOf {
@@ -963,7 +895,7 @@ private fun ProxiesListModeContent(
                                 val raw = state.groupMap[groupName]?.proxies.orEmpty()
                                 if (raw.isNotEmpty()) {
                                     val sorted = sortIndexedProxies(raw, display.nodeSortMode, state.delayCache, groupName)
-                                    val filtered = filterIndexedProxies(sorted, searchQuery, availableOnly, state.delayCache, groupName)
+                                    val filtered = filterIndexedProxies(sorted, searchQuery)
                                     put(groupName, filtered.chunked(cols))
                                 }
                             }

@@ -87,7 +87,7 @@ class ProxiesScreenKeyTest {
     }
 
     @Test
-    fun `filterIndexedProxies filters by query and availableOnly`() {
+    fun `filterIndexedProxies filters by query across name and protocol type`() {
         val raw = listOf(
             Proxy(name = "HK-Fast", type = "VLESS", delay = 45),
             Proxy(name = "HK-Timeout", type = "VLESS", delay = -2),
@@ -95,15 +95,13 @@ class ProxiesScreenKeyTest {
             Proxy(name = "DIRECT", type = "Direct", delay = 0)
         )
         val indexed = indexProxiesWithOccurrences(raw)
-        val delays = mapOf(
-            "Proxy:HK-Fast" to SpeedTestState.Success(45),
-            "Proxy:HK-Timeout" to SpeedTestState.Timeout
-        )
 
-        val byQuery = filterIndexedProxies(indexed, query = "hk", availableOnly = false, delayCache = delays, groupName = "Proxy")
-        assertEquals(listOf("HK-Fast", "HK-Timeout"), byQuery.map { it.proxy.name })
+        assertEquals(raw.map { it.name }, filterIndexedProxies(indexed, query = "   ").map { it.proxy.name })
 
-        val available = filterIndexedProxies(indexed, query = "", availableOnly = true, delayCache = delays, groupName = "Proxy")
-        assertEquals(listOf("HK-Fast", "DIRECT"), available.map { it.proxy.name })
+        val byName = filterIndexedProxies(indexed, query = " hk ")
+        assertEquals(listOf("HK-Fast", "HK-Timeout"), byName.map { it.proxy.name })
+
+        val byType = filterIndexedProxies(indexed, query = "trojan")
+        assertEquals(listOf("JP-Untested"), byType.map { it.proxy.name })
     }
 }

@@ -9,6 +9,31 @@ The release workflow reads the section whose heading matches the `versionName` i
 
 ## [Unreleased]
 
+## [1.0.9] - 2026-12-02
+
+### Added
+
+- **Proxy Node Search Bar**: Added a live `CupertinoSearchBar` in `ProxiesScreen` to filter proxy nodes by name or protocol type across both Tabs and List view modes.
+- **DNS Diagnostics & Cache Controls**: Added interactive domain lookup testing (`dns_query_placeholder`), DNS cache flushing (`dns_flush_cache`), and Fake-IP cache flushing (`dns_flush_fakeip`) in `DnsScreen` backed by `MihomoApi`.
+- **Core Memory GC & Geo Build Metadata**: Added a manual core garbage-collection action (`core_force_gc`) and GeoIP database build-date display (`core_geo_build_date`) in `CoreScreen`.
+- **LAN Password Generator & Android 17 VPN/Local Network Indicators**: Added a secure random password generator (`lan_password_generate`) and mandatory password enforcement before enabling LAN sharing in `NetworkShareScreen`, alongside Android 17 Local Network permission handling and Always-on / Lockdown VPN status indicators in `VpnTunnelScreen`.
+- **Bundled Local Vector Icon Set (`NexusIcons`)**: Replaced the `material-icons-extended` dependency with 39 bundled 24dp vector drawables (`res/drawable/ic_ms_*.xml`, including `autoMirrored="true"` on directional glyphs) and Detekt `ForbiddenImport` rules guarding against `androidx.compose.material.icons.*` and `androidx.compose.ui.composed`.
+
+### Changed
+
+- **Toolchain, Version Catalog & CI Hardening**: Upgraded to Gradle `9.9.3` and AGP `9.5.3` (built-in Kotlin `2.4.21`), consolidated dependencies into `gradle/libs.versions.toml` with `.github/dependabot.yml`, migrated `QrScanScreen` from `camera-view` (`PreviewView`) to native `CameraXViewfinder` (`camera-compose`), narrowed R8 `-dontwarn` rules, restored Detekt Type Resolution under AGP 9 with `config/detekt/detekt-baseline.xml`, and updated CI workflows and `gradle/verification-metadata.xml` (`474` verified components).
+- **Security, Core & Data Pipeline Hardening**:
+  - Hardened `LanPasswordCipher`, `SettingsManager`, and `BackupManager` with strict credential protection, fail-closed defaults, and safe merge-on-import behavior.
+  - Hardened `UrlValidation`, `NetworkClients`, `RemoteIcon`, `UpdateChecker`, `UpdateVerifier`, and `UpdateDownloadManager` against SSRF, unsafe redirects, and unverified update packages.
+  - Hardened `ConfigManager`, `ConfigValidation`, `ConfigSanitizer`, `ConfigScriptEngine`, `YamlSupport`, `ProfileParser`, `GeoDataManager`, `MihomoApi`, `DnsRepository`, and `RequestRepository` (including IPv6 UID matching, safe YAML/script evaluation, and atomic Geo reloads).
+- **Compose `Modifier.Node` & UI Architecture**: Migrated custom interactive/overscroll/focus modifiers to `Modifier.Node`, refined `MainAppState`, `MainAppSubScreens`, `ProxiesSpeedTestEngine`, and `ProxiesRuntimeCacheStore`, unified edge-to-edge / display-cutout / IME inset handling, and expanded the JVM unit test suite (`50` suites / `420` tests).
+
+### Fixed
+
+- **Settings Bottom Bar Icon Distortion**: Replaced the off-center stroked path in `ic_ms_settings_outlined.xml` (and aligned `ic_ms_settings.xml`) with exact symmetrical Google Material Icons 24×24 vector paths centered at `(12, 12)`.
+- **VPN Lifecycle & System Integration**: Fixed `MihomoVpnService` / `VpnServiceSupport` lifecycle and Android 17 compatibility edge cases, `MihomoTileService`, `TileVpnLaunchActivity`, `BootReceiver`, `SubscriptionUpdateWorker`, and `DiagnosticsExporter` redaction/export robustness.
+- **Screen Interactions & Accessibility**: Fixed shortcut drag-reorder in `DashboardScreen`, rear-camera unavailability handling in `QrScanScreen`, script editing and undo/redo flows in `ScriptsScreen`, filtering and detail sheets across `LogsScreen`, `RequestLogsScreen`, `RulesScreen`, `ProfilesScreen`, and `AppRoutingScreen`, and accessibility/RTL/focus behavior across shared Cupertino and Loon components.
+
 ## [1.0.8] - 2026-11-26
 
 ### Added

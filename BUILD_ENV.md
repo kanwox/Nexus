@@ -51,3 +51,7 @@ Set-Location "E:\Projects\Nexus"
   - `:app:assembleDebug`：通过
   - `:app:assembleRelease`：通过（R8 裁剪启用、`-dontobfuscate`、收窄至 5 条 SnakeYAML `java.beans.*` `-dontwarn`；`app/build/outputs/apk/release/app-release.apk` 为 `versionCode = 28` / `versionName = "1.0.8"`，大小 `28.15 MiB` / `29,512,766` bytes，`apksigner verify` v2 签名校验通过）
   - `gradle/verification-metadata.xml`：474 个 `<component>` 校验条目，LF 换行（含 `aapt2-9.5.3-16666295` 的 `linux.jar`、`osx.jar`、`windows.jar` 三平台官方 SHA-256）
+
+### 后续轻量校验补充（v1.0.9，仅代码微调未打包）
+
+- 当前版本号已升级至 `versionCode = 29` / `versionName = "1.0.9"`；本次仅执行非打包轻量门禁 `.\gradlew.bat checkUiTokens detekt testDebugUnitTest --offline --no-daemon --console=plain` 全部通过（`:app:checkUiTokens` 75 文件 0 违规、`:app:detekt` 0 issues、`:app:testDebugUnitTest` 50 suites / 420 tests 全过），尚未重新打包 `1.0.9` APK。
