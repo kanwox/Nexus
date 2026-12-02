@@ -17,14 +17,21 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -44,12 +51,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,6 +77,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.github.mihomo.android.data.ConfigManager
 import com.github.mihomo.android.data.ProfileItem
 import com.github.mihomo.android.data.SubscriptionUpdateWorker
@@ -317,10 +329,14 @@ private fun ProfilesScreenBody(
     callbacks: ProfilesBodyCallbacks
 ) {
     val listState = rememberLazyListState()
-    val nowTick by produceState(initialValue = System.currentTimeMillis()) {
-        while (true) {
-            delay(60_000L)
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val nowTick by produceState(initialValue = System.currentTimeMillis(), lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             value = System.currentTimeMillis()
+            while (true) {
+                delay(60_000L)
+                value = System.currentTimeMillis()
+            }
         }
     }
     var profileFileSizes by remember { mutableStateOf(emptyMap<String, Long>()) }
@@ -337,6 +353,7 @@ private fun ProfilesScreenBody(
             .fillMaxSize()
             .background(LoonBg)
             .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
     ) {
         val remoteSubs = profiles.filter { profile -> !profile.url.isNullOrBlank() }
         ProfilesNavBar(
@@ -601,12 +618,14 @@ private fun ProfilesListBody(
     val itemSpacingPx = with(LocalDensity.current) { LIST_ITEM_SPACING_DP.dp.toPx() }
     val locale = LocalConfiguration.current.locales[0]
     val dateFormatter = remember(locale) { expireDateFormatter(locale) }
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+    val latestLocalProfiles by rememberUpdatedState(localProfiles)
 
     LazyColumn(
         state = listState,
         userScrollEnabled = draggedId == null,
         modifier = Modifier.fillMaxSize().bounceOverscroll(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 32.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 32.dp + navBarBottom),
         verticalArrangement = Arrangement.spacedBy(LIST_ITEM_SPACING_DP.dp)
     ) {
         if (localProfiles.isEmpty()) {
@@ -616,7 +635,7 @@ private fun ProfilesListBody(
                 item(key = "profile_reorder_hint") {
                     Text(
                         text = AppStrings.get("profile_reorder_hint", lang),
-                        color = LoonTextMuted,
+                        color = LoonTextSecondary,
                         style = LoonTextStyles.caption(),
                         modifier = Modifier.padding(start = 4.dp)
                     )
@@ -628,7 +647,7 @@ private fun ProfilesListBody(
                     nowTick, dateFormatter, canReorder, draggedId == profile.id, listState,
                     localProfiles, itemSpacingPx, lang, haptic,
                     onDragStart = { onDraggedIdChange(profile.id) },
-                    onDragEnd = { onCommitReorder(localProfiles); onDraggedIdChange(null) },
+                    onDragEnd = { onCommitReorder(latestLocalProfiles); onDraggedIdChange(null) },
                     onLocalReorder = onLocalReorder,
                     onSelect = { onSelectProfile(profile) },
                     onMore = { onOpenActionSheet(profile) }
@@ -648,28 +667,46 @@ private fun formatProfileSizeInfo(profile: ProfileItem, fileSizeBytes: Long?): S
 private fun Modifier.profileReorderDragModifier(
     canReorder: Boolean,
     profileId: String,
-    isDragging: Boolean,
+    isDraggingState: State<Boolean>,
     listState: LazyListState,
-    localProfiles: List<ProfileItem>,
+    localProfilesState: State<List<ProfileItem>>,
     itemSpacingPx: Float,
     getDragOffsetY: () -> Float,
     setDragOffsetY: (Float) -> Unit,
-    onDragStart: () -> Unit,
-    onSettle: () -> Unit,
-    onSnapTranslation: () -> Unit,
-    onLocalReorder: (List<ProfileItem>) -> Unit
+    onDragStartState: State<() -> Unit>,
+    onSettleState: State<() -> Unit>,
+    onSnapTranslationState: State<() -> Unit>,
+    onLocalReorderState: State<(List<ProfileItem>) -> Unit>
 ): Modifier = if (!canReorder) Modifier else pointerInput(profileId) {
+    var gestureActive = false
     detectDragGesturesAfterLongPress(
-        onDragStart = { setDragOffsetY(0f); onDragStart(); onSnapTranslation() },
-        onDragEnd = onSettle,
-        onDragCancel = onSettle,
+        onDragStart = {
+            gestureActive = true
+            setDragOffsetY(0f)
+            onDragStartState.value()
+            onSnapTranslationState.value()
+        },
+        onDragEnd = {
+            gestureActive = false
+            onSettleState.value()
+        },
+        onDragCancel = {
+            gestureActive = false
+            onSettleState.value()
+        },
         onDrag = { change, dragAmount ->
             change.consume()
-            if (!isDragging) return@detectDragGesturesAfterLongPress
+            if (!gestureActive && !isDraggingState.value) return@detectDragGesturesAfterLongPress
             val nextY = getDragOffsetY() + dragAmount.y
             setDragOffsetY(nextY)
-            reorderProfileListOnDrag(profileId, listState, localProfiles, nextY, itemSpacingPx, onLocalReorder)
-                ?.let(setDragOffsetY)
+            reorderProfileListOnDrag(
+                profileId = profileId,
+                listState = listState,
+                localProfiles = localProfilesState.value,
+                dragOffsetY = nextY,
+                itemSpacingPx = itemSpacingPx,
+                onLocalReorder = onLocalReorderState.value
+            )?.let(setDragOffsetY)
         }
     )
 }
@@ -715,14 +752,30 @@ private fun ProfileListCard(
         }
         Unit
     }
+    val isDraggingState = rememberUpdatedState(isDragging)
+    val localProfilesState = rememberUpdatedState(localProfiles)
+    val onDragStartState = rememberUpdatedState(onDragStart)
+    val onSettleState = rememberUpdatedState(settleDragCard)
+    val onSnapTranslationState = rememberUpdatedState<() -> Unit>({
+        scope.launch { dragTranslationY.snapTo(0f) }
+    })
+    val onLocalReorderState = rememberUpdatedState(onLocalReorder)
     val infoText = remember(profile, fileSizeBytes) { formatProfileSizeInfo(profile, fileSizeBytes) }
     val timeText = remember(profile.lastUpdated, lang, nowTick) { formatRelativeTime(profile.lastUpdated, lang, nowTick) }
     val (expireDateStr, expireColor) = resolveExpiryInfo(profile, isSub, nowTick, lang, dateFormatter)
     val dragModifier = Modifier.profileReorderDragModifier(
-        canReorder, profile.id, isDragging, listState, localProfiles, itemSpacingPx,
-        getDragOffsetY = { dragOffsetY }, setDragOffsetY = { next -> dragOffsetY = next },
-        onDragStart = onDragStart, onSettle = settleDragCard,
-        onSnapTranslation = { scope.launch { dragTranslationY.snapTo(0f) } }, onLocalReorder = onLocalReorder
+        canReorder = canReorder,
+        profileId = profile.id,
+        isDraggingState = isDraggingState,
+        listState = listState,
+        localProfilesState = localProfilesState,
+        itemSpacingPx = itemSpacingPx,
+        getDragOffsetY = { dragOffsetY },
+        setDragOffsetY = { next -> dragOffsetY = next },
+        onDragStartState = onDragStartState,
+        onSettleState = onSettleState,
+        onSnapTranslationState = onSnapTranslationState,
+        onLocalReorderState = onLocalReorderState
     )
     val liftModifier = if (isDragging || dragTranslationY.value != 0f) {
         Modifier.zIndex(100f).graphicsLayer {

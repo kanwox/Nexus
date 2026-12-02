@@ -7,15 +7,24 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
@@ -28,12 +37,14 @@ import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,17 +75,19 @@ import com.github.mihomo.android.ui.components.CupertinoToast
 import com.github.mihomo.android.ui.components.IosHapticHelper
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.components.cupertinoGroupedItems
-import com.github.mihomo.android.ui.components.iosFocusRing
 import com.github.mihomo.android.ui.components.iosPressable
 import com.github.mihomo.android.ui.components.rememberClipboardCopy
 import com.github.mihomo.android.ui.components.rememberIosHaptic
 import com.github.mihomo.android.ui.theme.IosBlue
 import com.github.mihomo.android.ui.theme.IosGreen
+import com.github.mihomo.android.ui.theme.LocalWindowWidthClass
 import com.github.mihomo.android.ui.theme.LoonBg
+import com.github.mihomo.android.ui.theme.LoonCard
 import com.github.mihomo.android.ui.theme.LoonDangerText
 import com.github.mihomo.android.ui.theme.LoonInfoText
 import com.github.mihomo.android.ui.theme.LoonRadii
 import com.github.mihomo.android.ui.theme.LoonResponsiveContent
+import com.github.mihomo.android.ui.theme.LoonSeparator
 import com.github.mihomo.android.ui.theme.LoonSizes
 import com.github.mihomo.android.ui.theme.LoonSpacing
 import com.github.mihomo.android.ui.theme.LoonSuccessText
@@ -83,6 +96,7 @@ import com.github.mihomo.android.ui.theme.LoonTextPrimary
 import com.github.mihomo.android.ui.theme.LoonTextSecondary
 import com.github.mihomo.android.ui.theme.LoonTextStyles
 import com.github.mihomo.android.ui.theme.RoundedCornerShape
+import com.github.mihomo.android.ui.theme.WindowWidthClass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.time.Instant
@@ -171,15 +185,47 @@ private fun filterRequestRecords(
     }
 }
 
-private class RequestLogsUiState {
-    var searchQuery by mutableStateOf("")
-    var selectedFilter by mutableStateOf(RequestFilter.ALL)
-    var selectedProtocol by mutableStateOf(RequestProtocolFilter.ALL)
-    var selectedApp by mutableStateOf<RequestAppOption?>(null)
+private class RequestLogsUiState(
+    initialSearchQuery: String = "",
+    initialFilter: RequestFilter = RequestFilter.ALL,
+    initialProtocol: RequestProtocolFilter = RequestProtocolFilter.ALL,
+    initialApp: RequestAppOption? = null
+) {
+    var searchQuery by mutableStateOf(initialSearchQuery)
+    var selectedFilter by mutableStateOf(initialFilter)
+    var selectedProtocol by mutableStateOf(initialProtocol)
+    var selectedApp by mutableStateOf(initialApp)
     var showFilterActionSheet by mutableStateOf(false)
     var showAppFilterSheet by mutableStateOf(false)
     var showClearActionSheet by mutableStateOf(false)
     var activeDetailRecordId by mutableStateOf<Long?>(null)
+}
+
+@Composable
+private fun rememberSaveableRequestLogsUiState(): RequestLogsUiState {
+    var savedSearch by rememberSaveable { mutableStateOf("") }
+    var savedFilterName by rememberSaveable { mutableStateOf(RequestFilter.ALL.name) }
+    var savedProtocolName by rememberSaveable { mutableStateOf(RequestProtocolFilter.ALL.name) }
+    var savedHasApp by rememberSaveable { mutableStateOf(false) }
+    var savedAppPackage by rememberSaveable { mutableStateOf<String?>(null) }
+    var savedAppLabel by rememberSaveable { mutableStateOf("") }
+
+    val ui = remember {
+        RequestLogsUiState(
+            initialSearchQuery = savedSearch,
+            initialFilter = runCatching { RequestFilter.valueOf(savedFilterName) }.getOrDefault(RequestFilter.ALL),
+            initialProtocol = runCatching { RequestProtocolFilter.valueOf(savedProtocolName) }
+                .getOrDefault(RequestProtocolFilter.ALL),
+            initialApp = if (savedHasApp) RequestAppOption(savedAppPackage, savedAppLabel) else null
+        )
+    }
+    savedSearch = ui.searchQuery
+    savedFilterName = ui.selectedFilter.name
+    savedProtocolName = ui.selectedProtocol.name
+    savedHasApp = ui.selectedApp != null
+    savedAppPackage = ui.selectedApp?.packageName
+    savedAppLabel = ui.selectedApp?.label.orEmpty()
+    return ui
 }
 
 private data class RequestFilterUiState(
@@ -259,8 +305,9 @@ fun RequestLogsScreen(
     val lang = LocalAppLanguage.current
     val copyToClipboard = rememberClipboardCopy()
     val haptic = rememberIosHaptic()
+    val isExpanded = LocalWindowWidthClass.current == WindowWidthClass.EXPANDED
     val records by RequestRepository.recordsFlow.collectAsStateWithLifecycle()
-    val ui = remember { RequestLogsUiState() }
+    val ui = rememberSaveableRequestLogsUiState()
     val formatters = rememberRequestLogFormatters()
 
     val filteredRecords = remember(records, ui.searchQuery, ui.selectedFilter, ui.selectedProtocol, ui.selectedApp) {
@@ -270,8 +317,23 @@ fun RequestLogsScreen(
     val activeDetailRecord = remember(records, ui.activeDetailRecordId) {
         ui.activeDetailRecordId?.let { id -> records.firstOrNull { item -> item.id == id } }
     }
+    val listData = RequestLogsListData(
+        selectedFilter = ui.selectedFilter,
+        selectedProtocol = ui.selectedProtocol,
+        selectedApp = ui.selectedApp,
+        filteredRecords = filteredRecords,
+        activeCount = filterCounts.activeCount,
+        timeFormat = formatters.timeFormat
+    )
 
-    Column(modifier = Modifier.fillMaxSize().background(LoonBg).statusBarsPadding()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(LoonBg)
+            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+            .imePadding()
+    ) {
         RequestLogsNavBar(
             lang = lang,
             selectedFilter = ui.selectedFilter,
@@ -284,28 +346,37 @@ fun RequestLogsScreen(
             onOpenClear = { haptic.selection(); ui.showClearActionSheet = true }
         )
 
-        LoonResponsiveContent(modifier = Modifier.fillMaxWidth().weight(1f)) {
-            RequestLogsListContent(
+        if (isExpanded) {
+            RequestLogsExpandedTwoPane(
                 lang = lang,
                 searchQuery = ui.searchQuery,
-                listData = RequestLogsListData(
-                    selectedFilter = ui.selectedFilter,
-                    selectedProtocol = ui.selectedProtocol,
-                    selectedApp = ui.selectedApp,
-                    filteredRecords = filteredRecords,
-                    activeCount = filterCounts.activeCount,
-                    timeFormat = formatters.timeFormat
-                ),
+                listData = listData,
+                activeDetailRecord = activeDetailRecord,
+                detailTimeFormat = formatters.detailTimeFormat,
                 onSearchQueryChange = { query -> ui.searchQuery = query },
                 onSelectProtocol = { protocol -> ui.selectedProtocol = protocol },
-                onSelectRecord = { id -> haptic.lightTick(); ui.activeDetailRecordId = id }
+                onSelectRecord = { id -> haptic.lightTick(); ui.activeDetailRecordId = id },
+                onCopy = { text -> copyToClipboard(text) },
+                onConnectionClosed = { ui.activeDetailRecordId = null },
+                modifier = Modifier.fillMaxWidth().weight(1f)
             )
+        } else {
+            LoonResponsiveContent(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                RequestLogsListContent(
+                    lang = lang,
+                    searchQuery = ui.searchQuery,
+                    listData = listData,
+                    onSearchQueryChange = { query -> ui.searchQuery = query },
+                    onSelectProtocol = { protocol -> ui.selectedProtocol = protocol },
+                    onSelectRecord = { id -> haptic.lightTick(); ui.activeDetailRecordId = id }
+                )
+            }
         }
     }
 
     RequestLogsDetailAndClearSheets(
         lang = lang,
-        activeDetailRecord = activeDetailRecord,
+        activeDetailRecord = if (isExpanded) null else activeDetailRecord,
         detailTimeFormat = formatters.detailTimeFormat,
         showClearActionSheet = ui.showClearActionSheet,
         onCopy = { text -> copyToClipboard(text) },
@@ -313,6 +384,77 @@ fun RequestLogsScreen(
         onDismissClear = { ui.showClearActionSheet = false }
     )
     RequestLogsFilterSheetsHost(lang, ui, haptic, records, filteredRecords.size, filterCounts)
+}
+
+@Suppress("LongParameterList")
+@Composable
+private fun RequestLogsExpandedTwoPane(
+    lang: String,
+    searchQuery: String,
+    listData: RequestLogsListData,
+    activeDetailRecord: RequestRecord?,
+    detailTimeFormat: DateTimeFormatter,
+    onSearchQueryChange: (String) -> Unit,
+    onSelectProtocol: (RequestProtocolFilter) -> Unit,
+    onSelectRecord: (Long) -> Unit,
+    onCopy: (String) -> Unit,
+    onConnectionClosed: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(modifier = modifier) {
+        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            RequestLogsListContent(
+                lang = lang,
+                searchQuery = searchQuery,
+                listData = listData,
+                onSearchQueryChange = onSearchQueryChange,
+                onSelectProtocol = onSelectProtocol,
+                onSelectRecord = onSelectRecord
+            )
+        }
+        Box(modifier = Modifier.fillMaxHeight().width(0.5.dp).background(LoonSeparator))
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .padding(16.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            if (activeDetailRecord != null) {
+                Surface(
+                    shape = RoundedCornerShape(LoonRadii.card),
+                    color = LoonCard,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(vertical = 14.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = LoonSpacing.xl, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = AppStrings.get("requests_detail_title", lang),
+                                style = LoonTextStyles.navTitle(),
+                                color = LoonTextPrimary
+                            )
+                            RequestDetailTrailingStatus(isActive = activeDetailRecord.isActive, lang = lang)
+                        }
+                        RequestDetailBody(
+                            record = activeDetailRecord,
+                            lang = lang,
+                            detailTimeFormat = detailTimeFormat,
+                            onCopy = onCopy,
+                            onClosed = onConnectionClosed
+                        )
+                    }
+                }
+            } else {
+                RequestLogsEmptyState(lang = lang, searchQuery = "")
+            }
+        }
+    }
 }
 
 @Composable
@@ -422,8 +564,7 @@ private fun RequestLogsNavBar(
                     modifier = Modifier
                         .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                         .clip(actionShape)
-                        .iosFocusRing(actionShape)
-                        .iosPressable(onClick = onOpenFilter)
+                        .iosPressable(focusShape = actionShape, onClick = onOpenFilter)
                         .padding(horizontal = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -452,8 +593,7 @@ private fun RequestLogsNavBar(
                         modifier = Modifier
                             .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                             .clip(actionShape)
-                            .iosFocusRing(actionShape)
-                            .iosPressable(onClick = onOpenClear)
+                            .iosPressable(focusShape = actionShape, onClick = onOpenClear)
                             .padding(horizontal = 6.dp),
                         contentAlignment = Alignment.Center
                     ) {
@@ -478,11 +618,12 @@ private fun RequestLogsListContent(
     onSelectProtocol: (RequestProtocolFilter) -> Unit,
     onSelectRecord: (Long) -> Unit
 ) {
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .bounceOverscroll(),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
+        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp + navBarBottom)
     ) {
         requestLogsControlItems(
             lang = lang,
@@ -624,6 +765,29 @@ private fun RequestDetailSheet(
     onCopy: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    CupertinoModalBottomSheet(
+        onDismissRequest = onDismiss,
+        title = AppStrings.get("requests_detail_title", lang),
+        trailingAction = { RequestDetailTrailingStatus(isActive = record.isActive, lang = lang) }
+    ) {
+        RequestDetailBody(
+            record = record,
+            lang = lang,
+            detailTimeFormat = detailTimeFormat,
+            onCopy = onCopy,
+            onClosed = onDismiss
+        )
+    }
+}
+
+@Composable
+private fun RequestDetailBody(
+    record: RequestRecord,
+    lang: String,
+    detailTimeFormat: DateTimeFormatter,
+    onCopy: (String) -> Unit,
+    onClosed: () -> Unit
+) {
     val haptic = rememberIosHaptic()
     val scope = rememberCoroutineScope()
     var isClosing by remember(record.id) { mutableStateOf(false) }
@@ -631,69 +795,62 @@ private fun RequestDetailSheet(
         detailTimeFormat.format(Instant.ofEpochMilli(record.timestamp))
     }
 
-    CupertinoModalBottomSheet(
-        onDismissRequest = onDismiss,
-        title = AppStrings.get("requests_detail_title", lang),
-        trailingAction = { RequestDetailTrailingStatus(isActive = record.isActive, lang = lang) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = LoonSpacing.xl)
+            .padding(bottom = LoonSpacing.sm)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = LoonSpacing.xl)
-                .padding(bottom = LoonSpacing.sm)
-        ) {
-            Spacer(modifier = Modifier.height(6.dp))
-            RequestDetailTargetCard(record = record, lang = lang, onCopy = onCopy)
-            Spacer(modifier = Modifier.height(14.dp))
-            RequestDetailPolicyCard(record = record, lang = lang)
-            Spacer(modifier = Modifier.height(14.dp))
-            RequestDetailSourceCard(
-                record = record,
-                formattedDetailTime = formattedDetailTime,
-                lang = lang
-            )
+        Spacer(modifier = Modifier.height(6.dp))
+        RequestDetailTargetCard(record = record, lang = lang, onCopy = onCopy)
+        Spacer(modifier = Modifier.height(14.dp))
+        RequestDetailPolicyCard(record = record, lang = lang)
+        Spacer(modifier = Modifier.height(14.dp))
+        RequestDetailSourceCard(
+            record = record,
+            formattedDetailTime = formattedDetailTime,
+            lang = lang
+        )
 
-            if (record.isActive) {
-                Spacer(modifier = Modifier.height(18.dp))
-                val closeShape = RoundedCornerShape(LoonRadii.control)
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = LoonSizes.touchTargetMin)
-                        .clip(closeShape)
-                        .iosFocusRing(closeShape)
-                        .background(LoonDangerText.copy(alpha = 0.12f))
-                        .iosPressable(enabled = !isClosing) {
-                            haptic.impact()
-                            isClosing = true
-                            scope.launch {
-                                try {
-                                    val closed = RequestRepository.closeConnection(record.id)
-                                    isClosing = false
-                                    if (closed) {
-                                        onDismiss()
-                                        CupertinoToast.show(AppStrings.get("requests_close_success", lang))
-                                    } else {
-                                        CupertinoToast.show(
-                                            AppStrings.get("requests_close_failed", lang),
-                                            isDestructive = true
-                                        )
-                                    }
-                                } catch (e: CancellationException) {
-                                    isClosing = false
-                                    throw e
+        if (record.isActive) {
+            Spacer(modifier = Modifier.height(18.dp))
+            val closeShape = RoundedCornerShape(LoonRadii.control)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = LoonSizes.touchTargetMin)
+                    .clip(closeShape)
+                    .background(LoonDangerText.copy(alpha = 0.12f))
+                    .iosPressable(enabled = !isClosing, focusShape = closeShape) {
+                        haptic.impact()
+                        isClosing = true
+                        scope.launch {
+                            try {
+                                val closed = RequestRepository.closeConnection(record.id)
+                                isClosing = false
+                                if (closed) {
+                                    onClosed()
+                                    CupertinoToast.show(AppStrings.get("requests_close_success", lang))
+                                } else {
+                                    CupertinoToast.show(
+                                        AppStrings.get("requests_close_failed", lang),
+                                        isDestructive = true
+                                    )
                                 }
+                            } catch (e: CancellationException) {
+                                isClosing = false
+                                throw e
                             }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = AppStrings.get("requests_close_action", lang),
-                        color = LoonDangerText,
-                        style = LoonTextStyles.body().copy(fontWeight = FontWeight.SemiBold)
-                    )
-                }
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = AppStrings.get("requests_close_action", lang),
+                    color = LoonDangerText,
+                    style = LoonTextStyles.body().copy(fontWeight = FontWeight.SemiBold)
+                )
             }
         }
     }
@@ -719,7 +876,7 @@ private fun RequestDetailTrailingStatus(isActive: Boolean, lang: String) {
     } else {
         Text(
             text = AppStrings.get("requests_status_closed", lang),
-            color = LoonTextMuted,
+            color = LoonTextSecondary,
             style = LoonTextStyles.subtitle()
         )
     }
@@ -1101,8 +1258,8 @@ private fun RequestRecordBottomRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Text(text = " · ", color = LoonTextMuted, style = LoonTextStyles.subtitle())
-            Text(text = record.network, color = LoonTextMuted, style = LoonTextStyles.subtitle())
+            Text(text = " · ", color = LoonTextSecondary, style = LoonTextStyles.subtitle())
+            Text(text = record.network, color = LoonTextSecondary, style = LoonTextStyles.subtitle())
         }
 
         Spacer(modifier = Modifier.width(LoonSpacing.sm))
@@ -1123,7 +1280,7 @@ private fun RequestRecordBottomRow(
                 )
             }
         } else {
-            Text(text = formattedTime, color = LoonTextMuted, style = LoonTextStyles.subtitle())
+            Text(text = formattedTime, color = LoonTextSecondary, style = LoonTextStyles.subtitle())
         }
     }
 }

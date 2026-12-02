@@ -3,9 +3,13 @@
 package com.github.mihomo.android.ui.screens
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -13,15 +17,24 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.core.content.ContextCompat
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Warning
@@ -40,6 +53,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
@@ -47,6 +61,7 @@ import com.github.mihomo.android.i18n.AppStrings
 import com.github.mihomo.android.i18n.LocalAppLanguage
 import com.github.mihomo.android.service.VpnState
 import com.github.mihomo.android.ui.components.CupertinoButton
+import com.github.mihomo.android.ui.components.CupertinoButtonStyle
 import com.github.mihomo.android.ui.components.CupertinoGroupedSection
 import com.github.mihomo.android.ui.components.CupertinoIndentedDivider
 import com.github.mihomo.android.ui.components.CupertinoNavBar
@@ -75,14 +90,31 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.security.SecureRandom
 import java.util.Collections
 import java.util.Locale
+
+private const val ACCESS_LOCAL_NETWORK_PERMISSION = "android.permission.ACCESS_LOCAL_NETWORK"
+private const val ANDROID_17_API_LEVEL = 37
+private const val LAN_PASSWORD_LENGTH = 16
+private const val LAN_PASSWORD_ALPHABET =
+    "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+
+private fun generateSecureLanPassword(): String {
+    val random = SecureRandom()
+    return buildString(LAN_PASSWORD_LENGTH) {
+        repeat(LAN_PASSWORD_LENGTH) {
+            append(LAN_PASSWORD_ALPHABET[random.nextInt(LAN_PASSWORD_ALPHABET.length)])
+        }
+    }
+}
 
 private data class NetworkShareInfoData(
     val lang: String,
     val allowLan: Boolean,
     val allowLanPassword: String,
     val passwordDraft: String,
+    val revealPassword: Boolean,
     val vpnStatus: VpnState.Status,
     val proxyPort: Int,
     val localIp: String?,
@@ -92,6 +124,7 @@ private data class NetworkShareInfoData(
 private data class NetworkShareCallbacks(
     val onAllowLanChanged: (Boolean) -> Unit,
     val onPasswordDraftChange: (String) -> Unit,
+    val onGeneratePassword: () -> Unit,
     val onSavePassword: () -> Unit,
     val copyToClipboard: (String) -> Unit
 )
@@ -112,7 +145,21 @@ fun NetworkShareScreen(
     val haptic = rememberIosHaptic()
 
     var passwordDraft by remember(allowLanPassword) { mutableStateOf(allowLanPassword) }
+    var revealPassword by remember { mutableStateOf(false) }
     var localIp by remember { mutableStateOf<String?>(null) }
+
+    val localNetworkPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            onAllowLanChanged(true)
+        } else {
+            CupertinoToast.show(
+                AppStrings.get("local_network_permission_required", lang),
+                isDestructive = true
+            )
+        }
+    }
 
     LaunchedEffect(allowLan, vpnStatus, mixedPort) {
         localIp = withContext(Dispatchers.IO) { getLocalIpAddress(context) }
@@ -122,11 +169,32 @@ fun NetworkShareScreen(
         if (!localIp.isNullOrBlank()) "$localIp:$mixedPort" else "127.0.0.1:$mixedPort"
     }
 
+    val handleAllowLanToggle: (Boolean) -> Unit = { enabled ->
+        if (!enabled) {
+            onAllowLanChanged(false)
+        } else if (allowLanPassword.isBlank()) {
+            CupertinoToast.show(
+                AppStrings.get("lan_password_required_error", lang),
+                isDestructive = true
+            )
+        } else if (
+            Build.VERSION.SDK_INT >= ANDROID_17_API_LEVEL &&
+            ContextCompat.checkSelfPermission(context, ACCESS_LOCAL_NETWORK_PERMISSION) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            localNetworkPermissionLauncher.launch(ACCESS_LOCAL_NETWORK_PERMISSION)
+        } else {
+            onAllowLanChanged(true)
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(LoonBg)
             .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+            .imePadding()
     ) {
         CupertinoNavBar(
             title = AppStrings.get("network_share_screen_title", lang),
@@ -141,6 +209,7 @@ fun NetworkShareScreen(
                     allowLan = allowLan,
                     allowLanPassword = allowLanPassword,
                     passwordDraft = passwordDraft,
+                    revealPassword = revealPassword,
                     vpnStatus = vpnStatus,
                     proxyPort = mixedPort,
                     localIp = localIp,
@@ -148,11 +217,23 @@ fun NetworkShareScreen(
                 ),
                 haptic = haptic,
                 callbacks = NetworkShareCallbacks(
-                    onAllowLanChanged = onAllowLanChanged,
+                    onAllowLanChanged = handleAllowLanToggle,
                     onPasswordDraftChange = { next -> passwordDraft = next },
+                    onGeneratePassword = {
+                        passwordDraft = generateSecureLanPassword()
+                        revealPassword = true
+                    },
                     onSavePassword = {
-                        onAllowLanPasswordChanged(passwordDraft)
-                        CupertinoToast.show(AppStrings.get("saved_toast", lang))
+                        val trimmed = passwordDraft.trim()
+                        if (allowLan && trimmed.isBlank()) {
+                            CupertinoToast.show(
+                                AppStrings.get("lan_password_required_error", lang),
+                                isDestructive = true
+                            )
+                        } else {
+                            revealPassword = false
+                            onAllowLanPasswordChanged(trimmed)
+                        }
                     },
                     copyToClipboard = copyToClipboard
                 )
@@ -167,11 +248,12 @@ private fun NetworkShareListContent(
     haptic: IosHapticHelper,
     callbacks: NetworkShareCallbacks
 ) {
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .bounceOverscroll(),
-        contentPadding = PaddingValues(top = 8.dp, bottom = 32.dp)
+        contentPadding = PaddingValues(top = 8.dp, bottom = 32.dp + navBarBottom)
     ) {
         item {
             CupertinoGroupedSection(
@@ -187,18 +269,20 @@ private fun NetworkShareListContent(
             }
         }
 
-        if (info.allowLan) {
-            item {
-                Spacer(modifier = Modifier.height(10.dp))
-                ShareAuthCard(
-                    lang = info.lang,
-                    passwordDraft = info.passwordDraft,
-                    savedPassword = info.allowLanPassword,
-                    onPasswordDraftChange = callbacks.onPasswordDraftChange,
-                    onSavePassword = callbacks.onSavePassword
-                )
-            }
+        item {
+            Spacer(modifier = Modifier.height(10.dp))
+            ShareAuthCard(
+                lang = info.lang,
+                passwordDraft = info.passwordDraft,
+                savedPassword = info.allowLanPassword,
+                revealPassword = info.revealPassword,
+                onPasswordDraftChange = callbacks.onPasswordDraftChange,
+                onGeneratePassword = callbacks.onGeneratePassword,
+                onSavePassword = callbacks.onSavePassword
+            )
+        }
 
+        if (info.allowLan) {
             item {
                 ShareStatusBanner(
                     lang = info.lang,
@@ -240,7 +324,9 @@ private fun ShareAuthCard(
     lang: String,
     passwordDraft: String,
     savedPassword: String,
+    revealPassword: Boolean,
     onPasswordDraftChange: (String) -> Unit,
+    onGeneratePassword: () -> Unit,
     onSavePassword: () -> Unit
 ) {
     CupertinoGroupedSection(
@@ -256,15 +342,29 @@ private fun ShareAuthCard(
                 value = passwordDraft,
                 onValueChange = onPasswordDraftChange,
                 placeholder = AppStrings.get("share_password_hint", lang),
-                visualTransformation = PasswordVisualTransformation()
+                visualTransformation = if (revealPassword) {
+                    VisualTransformation.None
+                } else {
+                    PasswordVisualTransformation()
+                }
             )
             Spacer(modifier = Modifier.height(10.dp))
-            CupertinoButton(
-                text = AppStrings.get("action_save", lang),
-                onClick = onSavePassword,
-                enabled = passwordDraft != savedPassword,
-                modifier = Modifier.align(Alignment.End)
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CupertinoButton(
+                    text = AppStrings.get("lan_password_generate", lang),
+                    onClick = onGeneratePassword,
+                    style = CupertinoButtonStyle.Tinted
+                )
+                CupertinoButton(
+                    text = AppStrings.get("action_save", lang),
+                    onClick = onSavePassword,
+                    enabled = passwordDraft.trim() != savedPassword
+                )
+            }
         }
     }
 }

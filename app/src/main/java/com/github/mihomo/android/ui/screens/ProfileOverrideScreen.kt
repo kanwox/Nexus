@@ -7,11 +7,18 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Code
@@ -91,6 +98,7 @@ fun ProfileOverrideScreen(
             .fillMaxSize()
             .background(LoonBg)
             .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
     ) {
         CupertinoNavBar(
             title = AppStrings.get("profile_override_title", lang),
@@ -112,17 +120,18 @@ fun ProfileOverrideScreen(
                             )
                             scope.launch {
                                 val reloadOk = saveProfileScriptsAndReload(context, profile.id, updated)
-                                if (!reloadOk) {
+                                // Pop first so the exit transition plays on stable content; the
+                                // list reload below would otherwise rebuild the screen mid-animation.
+                                onBack()
+                                onProfileUpdated(updated)
+                                if (reloadOk) {
+                                    CupertinoToast.show(AppStrings.get("override_saved", lang))
+                                } else {
                                     CupertinoToast.show(
                                         AppStrings.get("core_reload_failed", lang),
                                         isDestructive = true
                                     )
                                 }
-                                // Pop first so the exit transition plays on stable content; the
-                                // list reload below would otherwise rebuild the screen mid-animation.
-                                onBack()
-                                onProfileUpdated(updated)
-                                CupertinoToast.show(AppStrings.get("override_saved", lang))
                             }
                         }
                         .padding(horizontal = 8.dp, vertical = 6.dp),
@@ -161,11 +170,12 @@ private fun ProfileOverrideList(
     selectedScriptIds: MutableList<String>,
     onNavigateToScripts: () -> Unit
 ) {
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .bounceOverscroll(),
-        contentPadding = PaddingValues(top = 8.dp, bottom = 32.dp),
+        contentPadding = PaddingValues(top = 8.dp, bottom = 32.dp + navBarBottom),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {

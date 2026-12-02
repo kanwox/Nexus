@@ -3,11 +3,18 @@ package com.github.mihomo.android.ui.screens
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.verticalScroll
@@ -77,11 +84,13 @@ fun AppearanceScreen(
         "ru" to "Русский"
     )
 
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(LoonBg)
             .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
     ) {
         CupertinoNavBar(
             title = AppStrings.get("settings_appearance", lang),
@@ -99,7 +108,7 @@ fun AppearanceScreen(
                     .fillMaxSize()
                     .bounceOverscroll()
                     .verticalScroll(rememberScrollState())
-                    .padding(vertical = LoonSpacing.md),
+                    .padding(top = LoonSpacing.md, bottom = LoonSpacing.xxl + navBarBottom),
                 verticalArrangement = Arrangement.spacedBy(18.dp)
             ) {
                 AppearanceOptionSection(
@@ -130,7 +139,7 @@ fun AppearanceScreen(
                     onSelect = { code, _ ->
                         settingsManager.appLanguage = code
                         onAppLanguageChanged(code)
-                        CupertinoToast.show(AppStrings.get("language_updated", lang))
+                        CupertinoToast.show(AppStrings.get("language_updated", code))
                     }
                 )
             }

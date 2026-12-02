@@ -85,4 +85,25 @@ class ProxiesScreenKeyTest {
 
         assertEquals(listOf("0:Fast", "1:Fast", "0:Slow"), sorted.map { it.stableKey })
     }
+
+    @Test
+    fun `filterIndexedProxies filters by query and availableOnly`() {
+        val raw = listOf(
+            Proxy(name = "HK-Fast", type = "VLESS", delay = 45),
+            Proxy(name = "HK-Timeout", type = "VLESS", delay = -2),
+            Proxy(name = "JP-Untested", type = "Trojan", delay = 0),
+            Proxy(name = "DIRECT", type = "Direct", delay = 0)
+        )
+        val indexed = indexProxiesWithOccurrences(raw)
+        val delays = mapOf(
+            "Proxy:HK-Fast" to SpeedTestState.Success(45),
+            "Proxy:HK-Timeout" to SpeedTestState.Timeout
+        )
+
+        val byQuery = filterIndexedProxies(indexed, query = "hk", availableOnly = false, delayCache = delays, groupName = "Proxy")
+        assertEquals(listOf("HK-Fast", "HK-Timeout"), byQuery.map { it.proxy.name })
+
+        val available = filterIndexedProxies(indexed, query = "", availableOnly = true, delayCache = delays, groupName = "Proxy")
+        assertEquals(listOf("HK-Fast", "DIRECT"), available.map { it.proxy.name })
+    }
 }

@@ -30,19 +30,26 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -69,6 +76,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,6 +102,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.github.mihomo.android.data.ConfigManager
 import com.github.mihomo.android.data.ScriptItem
@@ -145,6 +154,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private data class ScriptEditorTarget(
+    val existingScriptId: String? = null,
     val existingScript: ScriptItem? = null,
     val templateNameKey: String? = null,
     val templateCode: String? = null
@@ -400,15 +410,48 @@ fun ScriptsScreen(
     val reduceMotion = LocalReduceMotion.current
 
     val latestOnScriptsChanged by androidx.compose.runtime.rememberUpdatedState(onScriptsChanged)
-    val controller = remember(context, scope) {
+    val controller = remember(context, lang, scope) {
         ScriptsListController(context, lang, scope) { latestOnScriptsChanged() }
     }
-    var editorTarget by remember { mutableStateOf<ScriptEditorTarget?>(null) }
+    var editorOpen by rememberSaveable { mutableStateOf(false) }
+    var editorScriptId by rememberSaveable { mutableStateOf<String?>(null) }
+    var editorTemplateNameKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var editorTemplateCode by rememberSaveable { mutableStateOf<String?>(null) }
+    var editorIsDirty by remember { mutableStateOf(false) }
     val dialogs = remember { ScriptListDialogsState() }
 
+    val openEditorTarget: (ScriptItem?, String?, String?) -> Unit = { script, templateKey, templateBody ->
+        editorScriptId = script?.id
+        editorTemplateNameKey = templateKey
+        editorTemplateCode = templateBody
+        editorIsDirty = false
+        editorOpen = true
+    }
+    val closeEditor: () -> Unit = {
+        editorOpen = false
+        editorScriptId = null
+        editorTemplateNameKey = null
+        editorTemplateCode = null
+        editorIsDirty = false
+    }
+
+    val editorTarget = if (editorOpen) {
+        val resolvedScript = editorScriptId?.let { id ->
+            controller.scripts.firstOrNull { item -> item.id == id }
+        }
+        ScriptEditorTarget(
+            existingScriptId = editorScriptId,
+            existingScript = resolvedScript,
+            templateNameKey = editorTemplateNameKey,
+            templateCode = editorTemplateCode
+        )
+    } else {
+        null
+    }
+
     val latestOnEditorVisibilityChanged by androidx.compose.runtime.rememberUpdatedState(onEditorVisibilityChanged)
-    androidx.compose.runtime.DisposableEffect(editorTarget != null) {
-        latestOnEditorVisibilityChanged(editorTarget != null)
+    androidx.compose.runtime.DisposableEffect(editorOpen && editorIsDirty) {
+        latestOnEditorVisibilityChanged(editorOpen && editorIsDirty)
         onDispose { latestOnEditorVisibilityChanged(false) }
     }
 
@@ -423,21 +466,69 @@ fun ScriptsScreen(
         onImported = { controller.refresh() }
     )
 
+    ScriptsAnimatedHost(
+        editorTarget = editorTarget,
+        reduceMotion = reduceMotion,
+        controller = controller,
+        onBack = onBack,
+        onDirtyChanged = { dirty -> editorIsDirty = dirty },
+        onCloseEditor = closeEditor,
+        onSaved = {
+            closeEditor()
+            scope.launch { controller.refresh() }
+        },
+        onOpenAdd = { haptic.selection(); dialogs.showAddSheet = true },
+        onOpenEditor = { script -> haptic.selection(); openEditorTarget(script, null, null) },
+        onOpenActions = { script -> haptic.impact(); dialogs.actionSheetScript = script }
+    )
+
+    ScriptsDialogsHost(
+        dialogs = dialogs,
+        readClipboardText = readClipboardText,
+        callbacks = ScriptDialogsCallbacks(
+            onOpenNewEditor = { openEditorTarget(null, null, null) },
+            onOpenTemplateEditor = { template ->
+                openEditorTarget(null, template.nameKey, template.code)
+            },
+            onPickLocalFile = { localFileLauncher.launch("*/*") },
+            onEditCode = { script -> openEditorTarget(script, null, null) },
+            onUpdateSingle = controller::updateSingle,
+            onRefresh = { scope.launch { controller.refresh() } }
+        )
+    )
+}
+
+@Suppress("LongParameterList")
+@Composable
+private fun ScriptsAnimatedHost(
+    editorTarget: ScriptEditorTarget?,
+    reduceMotion: Boolean,
+    controller: ScriptsListController,
+    onBack: () -> Unit,
+    onDirtyChanged: (Boolean) -> Unit,
+    onCloseEditor: () -> Unit,
+    onSaved: () -> Unit,
+    onOpenAdd: () -> Unit,
+    onOpenEditor: (ScriptItem) -> Unit,
+    onOpenActions: (ScriptItem) -> Unit
+) {
     AnimatedContent(
         targetState = editorTarget,
+        contentKey = { target ->
+            if (target == null) "list" else "editor:${target.existingScriptId.orEmpty()}:${target.templateNameKey.orEmpty()}"
+        },
         transitionSpec = { resolveScriptEditorTransition(targetState, reduceMotion) },
         label = "scripts_page_transition"
     ) { activeEditor ->
         if (activeEditor != null) {
             ScriptEditorScreen(
+                existingScriptId = activeEditor.existingScriptId,
                 existingScript = activeEditor.existingScript,
                 templateNameKey = activeEditor.templateNameKey,
                 templateCode = activeEditor.templateCode,
-                onBack = { editorTarget = null },
-                onSaved = {
-                    editorTarget = null
-                    scope.launch { controller.refresh() }
-                }
+                onDirtyChanged = onDirtyChanged,
+                onBack = onCloseEditor,
+                onSaved = onSaved
             )
         } else {
             ScriptsListScaffold(
@@ -447,28 +538,13 @@ fun ScriptsScreen(
                 actions = ScriptsScaffoldActions(
                     onBack = onBack,
                     onUpdateAll = controller::updateAllRemote,
-                    onOpenAdd = { haptic.selection(); dialogs.showAddSheet = true },
-                    onOpenEditor = { script -> haptic.selection(); editorTarget = ScriptEditorTarget(existingScript = script) },
-                    onOpenActions = { script -> haptic.impact(); dialogs.actionSheetScript = script }
+                    onOpenAdd = onOpenAdd,
+                    onOpenEditor = onOpenEditor,
+                    onOpenActions = onOpenActions
                 )
             )
         }
     }
-
-    ScriptsDialogsHost(
-        dialogs = dialogs,
-        readClipboardText = readClipboardText,
-        callbacks = ScriptDialogsCallbacks(
-            onOpenNewEditor = { editorTarget = ScriptEditorTarget(existingScript = null) },
-            onOpenTemplateEditor = { template ->
-                editorTarget = ScriptEditorTarget(templateNameKey = template.nameKey, templateCode = template.code)
-            },
-            onPickLocalFile = { localFileLauncher.launch("*/*") },
-            onEditCode = { script -> editorTarget = ScriptEditorTarget(existingScript = script) },
-            onUpdateSingle = controller::updateSingle,
-            onRefresh = { scope.launch { controller.refresh() } }
-        )
-    )
 }
 
 @Composable
@@ -479,12 +555,14 @@ private fun ScriptsListScaffold(
     actions: ScriptsScaffoldActions
 ) {
     val lang = LocalAppLanguage.current
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(LoonBg)
             .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
     ) {
         CupertinoNavBar(
             title = AppStrings.get("scripts_title", lang),
@@ -509,7 +587,7 @@ private fun ScriptsListScaffold(
                 modifier = Modifier
                     .fillMaxSize()
                     .bounceOverscroll(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 32.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 32.dp + navBarBottom),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 if (scripts.isEmpty()) {
@@ -548,8 +626,7 @@ private fun ScriptsNavBarActions(
             modifier = Modifier
                 .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                 .clip(CircleShape)
-                .iosFocusRing(CircleShape)
-                .iosPressable(enabled = !isUpdatingAll) {
+                .iosPressable(enabled = !isUpdatingAll, focusShape = CircleShape) {
                     haptic.selection()
                     onUpdateAll()
                 },
@@ -571,8 +648,7 @@ private fun ScriptsNavBarActions(
             modifier = Modifier
                 .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                 .clip(CircleShape)
-                .iosFocusRing(CircleShape)
-                .iosPressable(onClick = onOpenAdd),
+                .iosPressable(focusShape = CircleShape, onClick = onOpenAdd),
             contentAlignment = Alignment.Center
         ) {
             Icon(
@@ -1058,27 +1134,81 @@ private fun ScriptDeleteConfirmDialog(
     )
 }
 
-private class ScriptEditorDocumentState(initialValue: TextFieldValue) {
+private enum class UndoEditKind { NONE, INSERT, DELETE }
+
+private class ScriptEditorDocumentState(
+    initialValue: TextFieldValue,
+    private val onTextChanged: (String) -> Unit = {}
+) {
     var textFieldValue by mutableStateOf(initialValue)
     private val undoStack = mutableStateListOf(initialValue)
     private var undoIndex by mutableIntStateOf(0)
+    private var lastEditTimestampMs: Long = 0L
+    private var lastEditKind: UndoEditKind = UndoEditKind.NONE
 
     val canUndo: Boolean get() = undoIndex > 0
     val canRedo: Boolean get() = undoIndex < undoStack.lastIndex
 
-    fun updateCode(newValue: TextFieldValue) {
+    fun updateCode(newValue: TextFieldValue, forceSnapshot: Boolean = false) {
         val oldText = textFieldValue.text
         textFieldValue = newValue
-        if (newValue.text != oldText) {
-            while (undoStack.size > undoIndex + 1) {
-                undoStack.removeAt(undoStack.lastIndex)
-            }
-            if (undoStack.size >= MAX_UNDO_STEPS) {
-                undoStack.removeAt(0)
-            }
-            undoStack.add(newValue)
-            undoIndex = undoStack.lastIndex
+        if (newValue.text == oldText) return
+        onTextChanged(newValue.text)
+        val nowMs = System.currentTimeMillis()
+        val delta = newValue.text.length - oldText.length
+        val editKind = resolveEditKind(delta)
+        val isBoundary = isBreakCharInsertion(delta, newValue)
+        if (canCoalesceEdit(forceSnapshot, delta, isBoundary, editKind, nowMs)) {
+            undoStack[undoIndex] = newValue
+        } else {
+            pushUndoSnapshot(newValue)
         }
+        lastEditTimestampMs = nowMs
+        lastEditKind = if (forceSnapshot || kotlin.math.abs(delta) != 1 || isBoundary) {
+            UndoEditKind.NONE
+        } else {
+            editKind
+        }
+    }
+
+    private fun resolveEditKind(delta: Int): UndoEditKind = when {
+        delta > 0 -> UndoEditKind.INSERT
+        delta < 0 -> UndoEditKind.DELETE
+        else -> UndoEditKind.NONE
+    }
+
+    private fun isBreakCharInsertion(delta: Int, value: TextFieldValue): Boolean {
+        if (delta != 1) return false
+        val cursor = value.selection.start
+        if (cursor !in 1..value.text.length) return false
+        val inserted = value.text[cursor - 1]
+        return inserted == '\n' || inserted == ' '
+    }
+
+    private fun canCoalesceEdit(
+        forceSnapshot: Boolean,
+        delta: Int,
+        isBoundary: Boolean,
+        editKind: UndoEditKind,
+        nowMs: Long
+    ): Boolean = !forceSnapshot &&
+        undoIndex > 0 &&
+        undoIndex == undoStack.lastIndex &&
+        kotlin.math.abs(delta) == 1 &&
+        !isBoundary &&
+        editKind != UndoEditKind.NONE &&
+        editKind == lastEditKind &&
+        (nowMs - lastEditTimestampMs) in 0L..UNDO_COALESCE_WINDOW_MS
+
+    private fun pushUndoSnapshot(snapshot: TextFieldValue) {
+        while (undoStack.size > undoIndex + 1) {
+            undoStack.removeAt(undoStack.lastIndex)
+        }
+        if (undoStack.size >= MAX_UNDO_STEPS) {
+            undoStack.removeAt(0)
+        }
+        undoStack.add(snapshot)
+        undoIndex = undoStack.lastIndex
     }
 
     fun insertSymbol(symbol: String, cursorOffsetBack: Int) {
@@ -1087,20 +1217,27 @@ private class ScriptEditorDocumentState(initialValue: TextFieldValue) {
         val end = textFieldValue.selection.max.coerceIn(0, current.length)
         val updated = current.substring(0, start) + symbol + current.substring(end)
         val newCursor = (start + symbol.length - cursorOffsetBack).coerceIn(0, updated.length)
-        updateCode(TextFieldValue(text = updated, selection = TextRange(newCursor)))
+        updateCode(
+            newValue = TextFieldValue(text = updated, selection = TextRange(newCursor)),
+            forceSnapshot = true
+        )
     }
 
     fun undo() {
         if (canUndo) {
             undoIndex--
+            lastEditKind = UndoEditKind.NONE
             textFieldValue = undoStack[undoIndex]
+            onTextChanged(textFieldValue.text)
         }
     }
 
     fun redo() {
         if (canRedo) {
             undoIndex++
+            lastEditKind = UndoEditKind.NONE
             textFieldValue = undoStack[undoIndex]
+            onTextChanged(textFieldValue.text)
         }
     }
 }
@@ -1184,25 +1321,58 @@ private fun rememberHighlightedCode(
 @Composable
 private fun rememberLoadedScriptCode(
     context: Context,
+    existingScriptId: String?,
     existingScript: ScriptItem?,
     templateCode: String?
-): String? {
-    var loadedCode by remember(existingScript, templateCode) { mutableStateOf<String?>(null) }
-    LaunchedEffect(existingScript, templateCode) {
-        loadedCode = if (existingScript != null) {
-            withContext(Dispatchers.IO) { ScriptManager.readScriptCode(context, existingScript) }
-        } else {
+): Pair<ScriptItem?, String?> {
+    var resolvedScript by remember(existingScriptId, existingScript) { mutableStateOf(existingScript) }
+    var loadedCode by remember(existingScriptId, templateCode) { mutableStateOf<String?>(null) }
+    LaunchedEffect(existingScriptId, existingScript, templateCode) {
+        val script = existingScript ?: existingScriptId?.let { id ->
+            withContext(Dispatchers.IO) {
+                ScriptManager.getScripts(context).firstOrNull { item -> item.id == id }
+            }
+        }
+        resolvedScript = script
+        loadedCode = if (script != null) {
+            withContext(Dispatchers.IO) { ScriptManager.readScriptCode(context, script) }
+        } else if (existingScriptId == null) {
             templateCode ?: DEFAULT_NEW_SCRIPT_CODE
+        } else {
+            ""
         }
     }
-    return loadedCode
+    return resolvedScript to loadedCode
+}
+
+@Composable
+private fun rememberEditorScriptName(
+    editorSessionKey: String,
+    existingScript: ScriptItem?,
+    resolvedScript: ScriptItem?,
+    templateNameKey: String?,
+    lang: String
+): androidx.compose.runtime.MutableState<String> {
+    val nameState = rememberSaveable(editorSessionKey) {
+        mutableStateOf(
+            existingScript?.name ?: templateNameKey?.let { key -> AppStrings.get(key, lang) } ?: ""
+        )
+    }
+    LaunchedEffect(resolvedScript?.name) {
+        if (nameState.value.isBlank() && !resolvedScript?.name.isNullOrBlank()) {
+            nameState.value = resolvedScript.name
+        }
+    }
+    return nameState
 }
 
 @Composable
 private fun ScriptEditorScreen(
+    existingScriptId: String?,
     existingScript: ScriptItem?,
     templateNameKey: String?,
     templateCode: String?,
+    onDirtyChanged: (Boolean) -> Unit,
     onBack: () -> Unit,
     onSaved: () -> Unit
 ) {
@@ -1211,40 +1381,37 @@ private fun ScriptEditorScreen(
     val scope = rememberCoroutineScope()
     val haptic = rememberIosHaptic()
     val isDark = LocalLoonColors.current.isDark
+    val editorSessionKey = "${existingScriptId.orEmpty()}:${templateNameKey.orEmpty()}"
 
-    var scriptName by remember(existingScript, templateNameKey) {
-        mutableStateOf(
-            existingScript?.name ?: templateNameKey?.let { key -> AppStrings.get(key, lang) } ?: ""
-        )
-    }
+    val (resolvedScript, loadedCode) = rememberLoadedScriptCode(context, existingScriptId, existingScript, templateCode)
+    var scriptName by rememberEditorScriptName(editorSessionKey, existingScript, resolvedScript, templateNameKey, lang)
+    var savedDraftCode by rememberSaveable(editorSessionKey) { mutableStateOf<String?>(null) }
     var showNameDialog by remember { mutableStateOf(false) }
     var tempNameInput by remember { mutableStateOf("") }
     var isSaving by remember { mutableStateOf(false) }
+    var showDiscardDialog by remember { mutableStateOf(false) }
 
-    val loadedCode = rememberLoadedScriptCode(context, existingScript, templateCode)
     val document = remember(loadedCode) {
-        ScriptEditorDocumentState(TextFieldValue(text = loadedCode.orEmpty(), selection = TextRange.Zero))
+        ScriptEditorDocumentState(
+            initialValue = TextFieldValue(text = savedDraftCode ?: loadedCode.orEmpty(), selection = TextRange.Zero),
+            onTextChanged = { next -> savedDraftCode = next }
+        )
     }
     val saveContext = ScriptSaveContext(
         context = context,
-        existingScript = existingScript,
+        existingScript = resolvedScript,
         lang = lang,
         scope = scope,
         onSavingChange = { saving -> isSaving = saving },
-        onSaved = onSaved
+        onSaved = { savedDraftCode = null; onSaved() }
     )
-
-    var showDiscardDialog by remember { mutableStateOf(false) }
     val isDirty = loadedCode != null && document.textFieldValue.text != loadedCode
+    LaunchedEffect(isDirty) { onDirtyChanged(isDirty) }
     val requestBack: () -> Unit = {
-        if (isDirty) {
-            showDiscardDialog = true
-        } else {
-            onBack()
-        }
+        if (isDirty) showDiscardDialog = true else { savedDraftCode = null; onBack() }
     }
 
-    BackHandler(onBack = requestBack)
+    BackHandler(enabled = isDirty, onBack = { showDiscardDialog = true })
 
     ScriptEditorScaffold(
         scriptName = scriptName,
@@ -1265,6 +1432,41 @@ private fun ScriptEditorScreen(
         }
     )
 
+    ScriptEditorDialogsHost(
+        showDiscardDialog = showDiscardDialog,
+        showNameDialog = showNameDialog,
+        isEditingExisting = resolvedScript != null,
+        tempNameInput = tempNameInput,
+        lang = lang,
+        onConfirmDiscard = { showDiscardDialog = false; savedDraftCode = null; onBack() },
+        onDismissDiscard = { showDiscardDialog = false },
+        onTempNameChange = { value -> tempNameInput = value },
+        onConfirmName = {
+            val resolved = tempNameInput.trim().ifBlank { AppStrings.get("scripts_default_name", lang) }
+            scriptName = resolved
+            showNameDialog = false
+            if (!isSaving && loadedCode != null) {
+                launchScriptSave(saveContext, document.textFieldValue.text, resolved)
+            }
+        },
+        onDismissName = { showNameDialog = false }
+    )
+}
+
+@Suppress("LongParameterList")
+@Composable
+private fun ScriptEditorDialogsHost(
+    showDiscardDialog: Boolean,
+    showNameDialog: Boolean,
+    isEditingExisting: Boolean,
+    tempNameInput: String,
+    lang: String,
+    onConfirmDiscard: () -> Unit,
+    onDismissDiscard: () -> Unit,
+    onTempNameChange: (String) -> Unit,
+    onConfirmName: () -> Unit,
+    onDismissName: () -> Unit
+) {
     if (showDiscardDialog) {
         CupertinoAlertDialog(
             title = AppStrings.get("cancel", lang),
@@ -1272,30 +1474,20 @@ private fun ScriptEditorScreen(
             confirmText = AppStrings.get("confirm", lang),
             dismissText = AppStrings.get("cancel", lang),
             isDestructive = true,
-            onConfirm = {
-                showDiscardDialog = false
-                onBack()
-            },
-            onDismiss = { showDiscardDialog = false },
-            onDismissRequest = { showDiscardDialog = false }
+            onConfirm = onConfirmDiscard,
+            onDismiss = onDismissDiscard,
+            onDismissRequest = onDismissDiscard
         )
     }
 
     if (showNameDialog) {
         ScriptEditorNameDialog(
-            isEditingExisting = existingScript != null,
+            isEditingExisting = isEditingExisting,
             tempNameInput = tempNameInput,
             lang = lang,
-            onTempNameChange = { value -> tempNameInput = value },
-            onConfirm = {
-                val resolved = tempNameInput.trim().ifBlank { AppStrings.get("scripts_default_name", lang) }
-                scriptName = resolved
-                showNameDialog = false
-                if (!isSaving && loadedCode != null) {
-                    launchScriptSave(saveContext, document.textFieldValue.text, resolved)
-                }
-            },
-            onDismiss = { showNameDialog = false }
+            onTempNameChange = onTempNameChange,
+            onConfirm = onConfirmName,
+            onDismiss = onDismissName
         )
     }
 }
@@ -1321,6 +1513,7 @@ private fun ScriptEditorScaffold(
             .background(LoonCard)
             .statusBarsPadding()
             .navigationBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
             .imePadding()
     ) {
         ScriptEditorNavBar(
@@ -1370,7 +1563,7 @@ private fun ScriptEditorContentPane(
             highlightedSnapshot = highlightedSnapshot,
             isDark = isDark,
             lang = lang,
-            onValueChange = document::updateCode,
+            onValueChange = { next -> document.updateCode(next) },
             modifier = modifier
         )
     }
@@ -1422,8 +1615,7 @@ private fun ScriptEditorNavBar(
                 modifier = Modifier
                     .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                     .clip(shape)
-                    .iosFocusRing(shape)
-                    .iosPressable(enabled = isSaveEnabled, onClick = onSave)
+                    .iosPressable(enabled = isSaveEnabled, focusShape = shape, onClick = onSave)
                     .padding(horizontal = LoonSpacing.sm),
                 contentAlignment = Alignment.Center
             ) {
@@ -1468,7 +1660,11 @@ private fun ScriptCodeCanvas(
             .background(LoonCard)
             .verticalScroll(codeScrollState)
             .drawBehind {
-                val x = gutterWidth.toPx()
+                val x = if (layoutDirection == LayoutDirection.Rtl) {
+                    size.width - gutterWidth.toPx()
+                } else {
+                    gutterWidth.toPx()
+                }
                 drawLine(
                     color = separatorColor,
                     start = Offset(x, 0f),
@@ -1579,7 +1775,7 @@ private fun ScriptEditorAccessoryBar(
                 Box(
                     modifier = Modifier
                         .heightIn(min = LoonSizes.touchTargetMin)
-                        .widthIn(min = 40.dp)
+                        .widthIn(min = LoonSizes.touchTargetMin)
                         .clip(keyShape)
                         .iosFocusRing(keyShape)
                         .iosHighlightPressable { onInsertSymbol(insertText, backOffset) }
@@ -1625,6 +1821,7 @@ private fun AccessoryBarIconButton(
 private const val MAX_HIGHLIGHT_CHARS = 40_000
 private const val HIGHLIGHT_DEBOUNCE_MS = 120L
 private const val MAX_UNDO_STEPS = 50
+private const val UNDO_COALESCE_WINDOW_MS = 600L
 
 private class CodeSyntaxVisualTransformation(
     private val highlightedSnapshot: Pair<String, AnnotatedString>?,

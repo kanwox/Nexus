@@ -19,17 +19,24 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -65,6 +72,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -73,6 +81,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.github.kr328.clash.core.model.Proxy
@@ -104,6 +113,7 @@ import com.github.mihomo.android.ui.components.RequestLogsIllustration
 import com.github.mihomo.android.ui.components.RulesIllustration
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.components.cupertinoGroupedItems
+import com.github.mihomo.android.ui.components.iosFocusRing
 import com.github.mihomo.android.ui.components.iosPressable
 import com.github.mihomo.android.ui.components.rememberIosHaptic
 import com.github.mihomo.android.ui.theme.IosBlue
@@ -117,12 +127,10 @@ import com.github.mihomo.android.ui.theme.LoonExtraColors
 import com.github.mihomo.android.ui.theme.LoonInfoText
 import com.github.mihomo.android.ui.theme.LoonMotion
 import com.github.mihomo.android.ui.theme.LoonOrange
-import com.github.mihomo.android.ui.theme.LoonOrangeLight
 import com.github.mihomo.android.ui.theme.LoonRadii
 import com.github.mihomo.android.ui.theme.LoonResponsiveContent
 import com.github.mihomo.android.ui.theme.LoonSizes
 import com.github.mihomo.android.ui.theme.LoonSuccessText
-import com.github.mihomo.android.ui.theme.LoonTextMuted
 import com.github.mihomo.android.ui.theme.LoonTextPrimary
 import com.github.mihomo.android.ui.theme.LoonTextSecondary
 import com.github.mihomo.android.ui.theme.LoonTextStyles
@@ -237,13 +245,14 @@ private fun DashboardMainColumn(
     scrollState: ScrollState,
     callbacks: DashboardColumnCallbacks
 ) {
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     Column(
         modifier = Modifier
             .fillMaxSize()
             .bounceOverscroll()
             .verticalScroll(state = scrollState, enabled = columnState.draggedId == null)
             .padding(horizontal = 20.dp)
-            .padding(bottom = 110.dp)
+            .padding(bottom = 110.dp + navBarBottom)
     ) {
         DashboardHeader(
             lang, status.currentMode, columnState.isRunning || columnState.isStarting,
@@ -299,7 +308,13 @@ fun DashboardScreen(
             .mapNotNull { id -> allShortcutMap[id] }
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(rememberTopBgBrush()).statusBarsPadding()) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(rememberTopBgBrush())
+            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+    ) {
         LoonResponsiveContent(modifier = Modifier.fillMaxSize()) {
             DashboardMainColumn(
                 status = status,
@@ -466,6 +481,7 @@ private fun DashboardHeader(
             modifier = Modifier
                 .defaultMinSize(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                 .clip(modeShape)
+                .iosFocusRing(modeShape)
                 .clickable(role = Role.Button, onClick = onOpenModePicker)
                 .padding(vertical = 4.dp, horizontal = 2.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -476,13 +492,13 @@ private fun DashboardHeader(
                     TunnelMode.GLOBAL -> AppStrings.get("mode_global", lang)
                     TunnelMode.DIRECT -> AppStrings.get("mode_direct", lang)
                 },
-                color = LoonOrangeLight,
+                color = LoonWarningText,
                 style = LoonTextStyles.value().copy(fontWeight = FontWeight.SemiBold)
             )
             Icon(
                 imageVector = Icons.Default.ArrowDropDown,
                 contentDescription = AppStrings.get("select_mode", lang),
-                tint = LoonOrangeLight,
+                tint = LoonWarningText,
                 modifier = Modifier.size(18.dp)
             )
         }
@@ -512,6 +528,7 @@ private fun DashboardShortcutsHeader(
             modifier = Modifier
                 .defaultMinSize(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                 .clip(editShape)
+                .iosFocusRing(editShape)
                 .clickable(role = Role.Button, onClick = onToggleEdit)
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             contentAlignment = Alignment.Center
@@ -561,6 +578,7 @@ private fun ShortcutDragGridItem(
     callbacks: ShortcutDragGridCallbacks
 ) {
     val reduceMotion = LocalReduceMotion.current
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val isBeingDragged = data.draggedId == item.id
     val visualSlot = computeVisualSlot(
         data.origSlot, isBeingDragged, data.draggedId != null,
@@ -588,6 +606,7 @@ private fun ShortcutDragGridItem(
     val finalMod = if (data.isEditing) {
         baseMod.shortcutDragModifier(
             dragContext = ShortcutDragTargetContext(item.id, data.metrics, data.draggedId, data.dragState),
+            isRtl = isRtl,
             displayedRef = currentDisplayedRef,
             localOrderRef = currentLocalOrderRef,
             onDraggedIdChanged = callbacks.onDraggedIdChanged,
@@ -621,11 +640,12 @@ private class ShortcutGridDragState {
 
 private fun Modifier.shortcutDragModifier(
     dragContext: ShortcutDragTargetContext,
+    isRtl: Boolean,
     displayedRef: State<List<ShortcutDef>>,
     localOrderRef: State<List<String>>,
     onDraggedIdChanged: (String?) -> Unit,
     onOrderChanged: (List<String>) -> Unit
-): Modifier = pointerInput(dragContext.itemId, dragContext.metrics) {
+): Modifier = pointerInput(dragContext.itemId, dragContext.metrics, isRtl) {
     val itemId = dragContext.itemId
     val metrics = dragContext.metrics
     val dragState = dragContext.dragState
@@ -654,7 +674,8 @@ private fun Modifier.shortcutDragModifier(
         onDrag = { change, dragAmount ->
             change.consume()
             if (dragState.activeDraggedId != itemId) return@detectDragGesturesAfterLongPress
-            val nextOffset = dragState.dragOffset + dragAmount
+            val adjustedDelta = Offset(if (isRtl) -dragAmount.x else dragAmount.x, dragAmount.y)
+            val nextOffset = dragState.dragOffset + adjustedDelta
             dragState.dragOffset = nextOffset
             val targetIdx = resolveHoverSlot(
                 dragState.startSlotX + nextOffset.x, dragState.startSlotY + nextOffset.y,
@@ -819,7 +840,9 @@ private fun AddShortcutFooterButton(
                 text = if (hiddenCount == 0) {
                     AppStrings.get("shortcuts_all_shown", lang)
                 } else {
-                    "${AppStrings.get("shortcuts_add", lang)} ($hiddenCount)"
+                    AppStrings.get("filter_count", lang)
+                        .replace("{label}", AppStrings.get("shortcuts_add", lang))
+                        .replace("{n}", hiddenCount.toString())
                 },
                 color = LoonTextPrimary,
                 style = LoonTextStyles.value().copy(fontWeight = FontWeight.Bold)
@@ -1056,7 +1079,7 @@ private fun QuickNodeSheetRow(
             Spacer(modifier = Modifier.height(2.dp))
             Text(
                 text = proxy.type.uppercase(Locale.ROOT),
-                color = LoonTextMuted,
+                color = LoonTextSecondary,
                 style = LoonTextStyles.subtitle()
             )
         }
@@ -1140,13 +1163,14 @@ private fun HiddenShortcutCard(
 
 @Composable
 private fun QuickNodeStatusContent(slot: LatencySlotState) {
+    val lang = LocalAppLanguage.current
     when (slot) {
         LatencySlotState.Testing -> CupertinoActivityIndicator(
             modifier = Modifier.size(14.dp),
             color = IosBlue
         )
         is LatencySlotState.Measured -> Text(
-            text = "${slot.delayMs} ms",
+            text = AppStrings.get("proxies_latency_ms", lang).replace("{ms}", slot.delayMs.toString()),
             color = when (slot.delayMs) {
                 in 1..250 -> LoonSuccessText
                 in 251..600 -> LoonWarningText
