@@ -3,27 +3,50 @@ package com.github.mihomo.android.ui.screens
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.github.mihomo.android.i18n.AppStrings
 import com.github.mihomo.android.i18n.LocalAppLanguage
+import com.github.mihomo.android.service.MihomoVpnService
 import com.github.mihomo.android.ui.components.CupertinoAlertDialog
 import com.github.mihomo.android.ui.components.CupertinoCell
 import com.github.mihomo.android.ui.components.CupertinoDivider
@@ -35,8 +58,17 @@ import com.github.mihomo.android.ui.components.CupertinoSwitchCell
 import com.github.mihomo.android.ui.components.CupertinoTextField
 import com.github.mihomo.android.ui.components.CupertinoToast
 import com.github.mihomo.android.ui.components.bounceOverscroll
+import com.github.mihomo.android.ui.theme.IosBlue
+import com.github.mihomo.android.ui.theme.IosGreen
 import com.github.mihomo.android.ui.theme.LoonBg
+import com.github.mihomo.android.ui.theme.LoonCard
+import com.github.mihomo.android.ui.theme.LoonCardBorder
+import com.github.mihomo.android.ui.theme.LoonInfoText
+import com.github.mihomo.android.ui.theme.LoonRadii
 import com.github.mihomo.android.ui.theme.LoonResponsiveContent
+import com.github.mihomo.android.ui.theme.LoonSuccessText
+import com.github.mihomo.android.ui.theme.LoonTextStyles
+import com.github.mihomo.android.ui.theme.RoundedCornerShape
 import java.util.Locale
 
 @Immutable
@@ -45,7 +77,7 @@ data class VpnTunnelUiState(
     val tunMtu: Int,
     val mixedPort: Int,
     val ipv6Enabled: Boolean,
-    val killSwitchEnabled: Boolean,
+    val killSwitchEnabled: Boolean = false,
     val allowBypassEnabled: Boolean,
     val allowPrivateSubs: Boolean,
     val bootOnStartup: Boolean
@@ -57,7 +89,7 @@ data class VpnTunnelCallbacks(
     val onTunMtuChanged: (Int) -> Unit,
     val onMixedPortChanged: (Int) -> Unit,
     val onIpv6EnabledChanged: (Boolean) -> Unit,
-    val onKillSwitchChanged: (Boolean) -> Unit,
+    val onKillSwitchChanged: (Boolean) -> Unit = {},
     val onAllowBypassChanged: (Boolean) -> Unit,
     val onAllowPrivateSubsChanged: (Boolean) -> Unit,
     val onBootOnStartupChanged: (Boolean) -> Unit
@@ -72,6 +104,7 @@ fun VpnTunnelScreen(
 ) {
     val lang = LocalAppLanguage.current
     val context = LocalContext.current
+    val vpnState by MihomoVpnService.vpnState.collectAsStateWithLifecycle()
 
     var showTunDialog by remember { mutableStateOf(false) }
     var showMixedPortDialog by remember { mutableStateOf(false) }
@@ -82,6 +115,7 @@ fun VpnTunnelScreen(
             .fillMaxSize()
             .background(LoonBg)
             .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
     ) {
         CupertinoNavBar(
             title = AppStrings.get("settings_vpn_tunnel", lang),
@@ -97,6 +131,8 @@ fun VpnTunnelScreen(
             VpnTunnelList(
                 state = state,
                 callbacks = callbacks,
+                isAlwaysOn = vpnState.isAlwaysOn,
+                isLockdownEnabled = vpnState.isLockdownEnabled,
                 lang = lang,
                 context = context,
                 onOpenTunDialog = { showTunDialog = true },
@@ -124,19 +160,27 @@ fun VpnTunnelScreen(
 private fun VpnTunnelList(
     state: VpnTunnelUiState,
     callbacks: VpnTunnelCallbacks,
+    isAlwaysOn: Boolean,
+    isLockdownEnabled: Boolean,
     lang: String,
     context: Context,
     onOpenTunDialog: () -> Unit,
     onOpenMtuDialog: () -> Unit,
     onOpenMixedPortDialog: () -> Unit
 ) {
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .bounceOverscroll(),
-        contentPadding = PaddingValues(top = 12.dp, bottom = 32.dp),
+        contentPadding = PaddingValues(top = 12.dp, bottom = 32.dp + navBarBottom),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        if (isLockdownEnabled) {
+            item {
+                VpnLockdownBanner(lang = lang)
+            }
+        }
         item {
             VpnCoreSection(
                 state = state,
@@ -151,16 +195,50 @@ private fun VpnTunnelList(
             VpnProtectionSection(
                 state = state,
                 callbacks = callbacks,
-                lang = lang,
-                context = context
+                lang = lang
             )
         }
         item {
             VpnSystemSection(
                 bootOnStartup = state.bootOnStartup,
+                isAlwaysOn = isAlwaysOn,
                 onBootOnStartupChanged = callbacks.onBootOnStartupChanged,
                 lang = lang,
                 context = context
+            )
+        }
+    }
+}
+
+@Composable
+private fun VpnLockdownBanner(lang: String) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+        shape = RoundedCornerShape(LoonRadii.card),
+        color = LoonCard,
+        border = BorderStroke(0.5.dp, LoonCardBorder)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(IosBlue.copy(alpha = 0.08f))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = Icons.Default.Lock,
+                contentDescription = null,
+                tint = LoonInfoText,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(10.dp))
+            Text(
+                text = AppStrings.get("vpn_lockdown_active_banner", lang),
+                color = LoonInfoText,
+                style = LoonTextStyles.calloutLarge(),
+                fontWeight = FontWeight.Medium
             )
         }
     }
@@ -209,19 +287,9 @@ private fun VpnCoreSection(
 private fun VpnProtectionSection(
     state: VpnTunnelUiState,
     callbacks: VpnTunnelCallbacks,
-    lang: String,
-    context: Context
+    lang: String
 ) {
     CupertinoGroupedSection {
-        // Real Kill Switch on Android is enforced by the OS ("Block connections without VPN").
-        // Direct users to the system VPN settings rather than toggling a non-functional TUN flag.
-        CupertinoCell(
-            title = AppStrings.get("settings_kill_switch", lang),
-            subtitle = AppStrings.get("settings_always_on_vpn_desc", lang),
-            showChevron = true,
-            onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) } }
-        )
-        CupertinoDivider()
         CupertinoSwitchCell(
             title = AppStrings.get("settings_allow_bypass", lang),
             checked = state.allowBypassEnabled,
@@ -239,6 +307,7 @@ private fun VpnProtectionSection(
 @Composable
 private fun VpnSystemSection(
     bootOnStartup: Boolean,
+    isAlwaysOn: Boolean,
     onBootOnStartupChanged: (Boolean) -> Unit,
     lang: String,
     context: Context
@@ -251,18 +320,25 @@ private fun VpnSystemSection(
         )
         CupertinoDivider()
         CupertinoCell(
-            title = AppStrings.get("settings_system_vpn", lang),
-            showChevron = true,
-            onClick = { runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) } }
-        )
-        CupertinoDivider()
-        CupertinoCell(
             title = AppStrings.get("settings_always_on_vpn", lang),
             subtitle = AppStrings.get("settings_always_on_vpn_desc", lang),
             showChevron = true,
+            trailing = if (isAlwaysOn) {
+                {
+                    Text(
+                        text = AppStrings.get("vpn_always_on_active_badge", lang),
+                        color = LoonSuccessText,
+                        style = LoonTextStyles.subtitleStrong(),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(LoonRadii.badge))
+                            .background(IosGreen.copy(alpha = 0.14f))
+                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            } else {
+                null
+            },
             onClick = {
-                // The system always-on screen is the REAL system-level kill switch
-                // ("Block connections without VPN"); this app cannot grant it for itself.
                 runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
             }
         )

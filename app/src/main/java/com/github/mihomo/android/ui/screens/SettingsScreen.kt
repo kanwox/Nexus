@@ -2,6 +2,8 @@
 
 package com.github.mihomo.android.ui.screens
 
+import android.content.Context
+import android.content.SharedPreferences
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -9,13 +11,20 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -32,8 +41,10 @@ import androidx.compose.material.icons.filled.VpnKey
 import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -43,6 +54,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.github.mihomo.android.data.ScriptItem
 import com.github.mihomo.android.data.ScriptManager
@@ -95,20 +109,42 @@ fun SettingsScreen(
 ) {
     val context = LocalContext.current
     val lang = LocalAppLanguage.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     var scripts by remember { mutableStateOf(emptyList<ScriptItem>()) }
+    var refreshTrigger by remember { mutableIntStateOf(0) }
     val installedVersion = remember { UpdateChecker.installedVersion(context) }
     val availableUpdate by UpdateChecker.availableUpdate.collectAsStateWithLifecycle()
 
-    LaunchedEffect(Unit) {
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshTrigger++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        val prefs = context.getSharedPreferences("scripts_manager", Context.MODE_PRIVATE)
+        val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            refreshTrigger++
+        }
+        prefs.registerOnSharedPreferenceChangeListener(prefsListener)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
+        }
+    }
+
+    LaunchedEffect(refreshTrigger) {
         scripts = withContext(Dispatchers.IO) { ScriptManager.getScripts(context) }
     }
 
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(LoonBg)
             .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
     ) {
         Row(
             modifier = Modifier
@@ -136,7 +172,7 @@ fun SettingsScreen(
                     .fillMaxSize()
                     .bounceOverscroll()
                     .verticalScroll(scrollState)
-                    .padding(bottom = 120.dp)
+                    .padding(bottom = 120.dp + navBarBottom)
             ) {
                 SettingsCoreSection(
                     lang = lang,

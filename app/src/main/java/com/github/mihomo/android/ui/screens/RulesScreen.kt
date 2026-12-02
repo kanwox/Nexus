@@ -9,15 +9,24 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -28,12 +37,14 @@ import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -56,17 +67,19 @@ import com.github.mihomo.android.ui.components.CupertinoTextField
 import com.github.mihomo.android.ui.components.CupertinoToast
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.components.cupertinoGroupedItems
-import com.github.mihomo.android.ui.components.iosFocusRing
 import com.github.mihomo.android.ui.components.iosPressable
 import com.github.mihomo.android.ui.components.rememberClipboardCopy
 import com.github.mihomo.android.ui.components.rememberIosHaptic
 import com.github.mihomo.android.ui.theme.IosBlue
 import com.github.mihomo.android.ui.theme.IosOrange
+import com.github.mihomo.android.ui.theme.LocalWindowWidthClass
 import com.github.mihomo.android.ui.theme.LoonBg
+import com.github.mihomo.android.ui.theme.LoonCard
 import com.github.mihomo.android.ui.theme.LoonDangerText
 import com.github.mihomo.android.ui.theme.LoonInfoText
 import com.github.mihomo.android.ui.theme.LoonRadii
 import com.github.mihomo.android.ui.theme.LoonResponsiveContent
+import com.github.mihomo.android.ui.theme.LoonSeparator
 import com.github.mihomo.android.ui.theme.LoonSizes
 import com.github.mihomo.android.ui.theme.LoonSpacing
 import com.github.mihomo.android.ui.theme.LoonTextMuted
@@ -75,6 +88,7 @@ import com.github.mihomo.android.ui.theme.LoonTextSecondary
 import com.github.mihomo.android.ui.theme.LoonTextStyles
 import com.github.mihomo.android.ui.theme.LoonWarningText
 import com.github.mihomo.android.ui.theme.RoundedCornerShape
+import com.github.mihomo.android.ui.theme.WindowWidthClass
 import kotlinx.coroutines.delay
 import java.util.Locale
 
@@ -150,30 +164,40 @@ fun RulesScreen(
     val lang = LocalAppLanguage.current
     val copyToClipboard = rememberClipboardCopy()
     val haptic = rememberIosHaptic()
+    val isExpanded = LocalWindowWidthClass.current == WindowWidthClass.EXPANDED
 
-    var searchQuery by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
-    var selectedFilter by remember { mutableStateOf(RuleFilter.ALL) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedFilter by rememberSaveable { mutableStateOf(RuleFilter.ALL) }
     var showFilterActionSheet by remember { mutableStateOf(false) }
     var activeDetailRule by remember { mutableStateOf<IndexedRule?>(null) }
     var showRuleTester by remember { mutableStateOf(false) }
-    var testerInput by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") }
+    var testerInput by rememberSaveable { mutableStateOf("") }
 
     val indexedRules = remember(rules) { rules.mapIndexed { idx, rule -> IndexedRule(idx, rule) } }
     var filteredRules by remember(indexedRules) { mutableStateOf(indexedRules) }
-    androidx.compose.runtime.LaunchedEffect(indexedRules, searchQuery, selectedFilter) {
+    LaunchedEffect(indexedRules, searchQuery, selectedFilter) {
         if (searchQuery.isNotBlank()) {
-            kotlinx.coroutines.delay(120L)
+            delay(120L)
         }
         filteredRules = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             filterIndexedRules(indexedRules, searchQuery, selectedFilter)
         }
     }
 
+    val listData = RulesListData(
+        tunnelMode = tunnelMode,
+        selectedFilter = selectedFilter,
+        totalRules = totalRules,
+        filteredRules = filteredRules
+    )
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(LoonBg)
             .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+            .imePadding()
     ) {
         RulesNavBar(
             lang = lang,
@@ -183,23 +207,31 @@ fun RulesScreen(
             onOpenTester = { haptic.selection(); showRuleTester = true }
         )
 
-        LoonResponsiveContent(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-        ) {
-            RulesListContent(
+        if (isExpanded) {
+            RulesExpandedTwoPane(
                 lang = lang,
                 searchQuery = searchQuery,
-                data = RulesListData(
-                    tunnelMode = tunnelMode,
-                    selectedFilter = selectedFilter,
-                    totalRules = totalRules,
-                    filteredRules = filteredRules
-                ),
+                data = listData,
+                activeDetailRule = activeDetailRule,
                 onSearchQueryChange = { query -> searchQuery = query },
-                onSelectRule = { indexed -> haptic.lightTick(); activeDetailRule = indexed }
+                onSelectRule = { indexed -> haptic.lightTick(); activeDetailRule = indexed },
+                onCopy = { text -> copyToClipboard(text) },
+                modifier = Modifier.fillMaxWidth().weight(1f)
             )
+        } else {
+            LoonResponsiveContent(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) {
+                RulesListContent(
+                    lang = lang,
+                    searchQuery = searchQuery,
+                    data = listData,
+                    onSearchQueryChange = { query -> searchQuery = query },
+                    onSelectRule = { indexed -> haptic.lightTick(); activeDetailRule = indexed }
+                )
+            }
         }
     }
 
@@ -210,7 +242,7 @@ fun RulesScreen(
             totalCount = indexedRules.size,
             filteredCount = filteredRules.size,
             selectedFilter = selectedFilter,
-            activeDetailRule = activeDetailRule,
+            activeDetailRule = if (isExpanded) null else activeDetailRule,
             showFilterSheet = showFilterActionSheet,
             showRuleTester = showRuleTester,
             testerInput = testerInput
@@ -224,6 +256,79 @@ fun RulesScreen(
             onDismissTester = { showRuleTester = false }
         )
     )
+}
+
+@Suppress("LongParameterList")
+@Composable
+private fun RulesExpandedTwoPane(
+    lang: String,
+    searchQuery: String,
+    data: RulesListData,
+    activeDetailRule: IndexedRule?,
+    onSearchQueryChange: (String) -> Unit,
+    onSelectRule: (IndexedRule) -> Unit,
+    onCopy: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(modifier = modifier) {
+        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            RulesListContent(
+                lang = lang,
+                searchQuery = searchQuery,
+                data = data,
+                onSearchQueryChange = onSearchQueryChange,
+                onSelectRule = onSelectRule
+            )
+        }
+        Box(modifier = Modifier.fillMaxHeight().width(0.5.dp).background(LoonSeparator))
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .padding(16.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            if (activeDetailRule != null) {
+                val rawRuleText = remember(activeDetailRule.rule) { formatRawRuleText(activeDetailRule.rule) }
+                Surface(
+                    shape = RoundedCornerShape(LoonRadii.card),
+                    color = LoonCard,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(LoonSpacing.xl)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = AppStrings.get("rules_detail_title", lang),
+                                style = LoonTextStyles.navTitle(),
+                                color = LoonTextPrimary
+                            )
+                            Text(
+                                text = AppStrings.get("rules_priority", lang)
+                                    .replace("{n}", (activeDetailRule.index + 1).toString()),
+                                color = LoonInfoText,
+                                style = LoonTextStyles.callout().copy(fontWeight = FontWeight.SemiBold)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                        RuleSyntaxCopyCard(rawRuleText = rawRuleText, lang = lang, onCopy = onCopy)
+                        Spacer(modifier = Modifier.height(14.dp))
+                        RuleAttributesCard(indexed = activeDetailRule, lang = lang, onCopy = onCopy)
+                    }
+                }
+            } else {
+                RulesEmptyPlaceholder(searchQuery = "", lang = lang)
+            }
+        }
+    }
 }
 
 @Composable
@@ -279,8 +384,7 @@ private fun RulesNavBar(
                 modifier = Modifier
                     .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                     .clip(actionShape)
-                    .iosFocusRing(actionShape)
-                    .iosPressable(onClick = onOpenFilter)
+                    .iosPressable(focusShape = actionShape, onClick = onOpenFilter)
                     .padding(horizontal = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -308,8 +412,7 @@ private fun RulesNavBar(
                 modifier = Modifier
                     .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                     .clip(actionShape)
-                    .iosFocusRing(actionShape)
-                    .iosPressable(onClick = onOpenTester)
+                    .iosPressable(focusShape = actionShape, onClick = onOpenTester)
                     .padding(horizontal = LoonSpacing.sm),
                 contentAlignment = Alignment.Center
             ) {
@@ -331,11 +434,12 @@ private fun RulesListContent(
     onSearchQueryChange: (String) -> Unit,
     onSelectRule: (IndexedRule) -> Unit
 ) {
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .bounceOverscroll(),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
+        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp + navBarBottom)
     ) {
         if (data.tunnelMode != TunnelMode.RULE) {
             item(key = "rules_mode_notice") {
@@ -528,9 +632,8 @@ private fun RuleSyntaxCopyCard(
             .fillMaxWidth()
             .heightIn(min = LoonSizes.touchTargetMin)
             .clip(cardShape)
-            .iosFocusRing(cardShape)
             .background(LoonBg)
-            .iosPressable {
+            .iosPressable(focusShape = cardShape) {
                 haptic.lightTick()
                 onCopy(rawRuleText)
                 CupertinoToast.show(AppStrings.get("rules_syntax_copied", lang))

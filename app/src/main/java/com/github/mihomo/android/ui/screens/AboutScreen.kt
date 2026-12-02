@@ -15,15 +15,22 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -79,12 +86,18 @@ import com.github.mihomo.android.ui.theme.LoonTextStyles
 import com.github.mihomo.android.ui.theme.RoundedCornerShape
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+
+private const val CORE_RESET_STOP_TIMEOUT_MS = 10_000L
+private val coreResetScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+private val coreResetInProgress = AtomicBoolean(false)
 
 @Immutable
 private data class AboutUpdateUiState(
@@ -154,15 +167,25 @@ private fun AboutUpdateDownloadEffect(
     context: Context,
     lang: String,
     downloadState: UpdateDownloadUiState,
-    unknownSourcesLauncher: ActivityResultLauncher<Intent>
+    unknownSourcesLauncher: ActivityResultLauncher<Intent>,
+    onVerifiedReadyChanged: (UpdateDownloadUiState.ReadyToInstall?) -> Unit
 ) {
     LaunchedEffect(downloadState) {
-        val ready = downloadState as? UpdateDownloadUiState.ReadyToInstall ?: return@LaunchedEffect
-        if (!ready.file.isFile) {
+        val ready = downloadState as? UpdateDownloadUiState.ReadyToInstall
+        if (ready == null) {
+            onVerifiedReadyChanged(null)
+            return@LaunchedEffect
+        }
+        val exists = withContext(Dispatchers.IO) { ready.file.isFile }
+        if (!exists) {
+            onVerifiedReadyChanged(null)
             UpdateDownloadManager.clearFinishedState()
-        } else if (ready.promptInstall) {
-            UpdateDownloadManager.consumeInstallPrompt()
-            launchApkInstall(context, ready.file, lang, unknownSourcesLauncher)
+        } else {
+            onVerifiedReadyChanged(ready)
+            if (ready.promptInstall) {
+                UpdateDownloadManager.consumeInstallPrompt()
+                launchApkInstall(context, ready.file, lang, unknownSourcesLauncher)
+            }
         }
     }
 }
@@ -213,7 +236,7 @@ private fun buildAboutOverlayActions(
     onDismissLogLevel = { state.showLogLevelSheet = false },
     onConfirmReset = {
         state.showResetDialog = false
-        scope.resetCoreSafely(context, lang, onCoreReset)
+        resetCoreSafely(context.applicationContext, lang, onCoreReset)
     },
     onDismissReset = { state.showResetDialog = false },
     onDismissUpdate = { state.showUpdateDialog = false },
@@ -243,8 +266,7 @@ fun AboutScreen(
     val availableUpdate by UpdateChecker.availableUpdate.collectAsStateWithLifecycle()
     val downloadState by UpdateDownloadManager.state.collectAsStateWithLifecycle()
     val isDownloadingUpdate = downloadState is UpdateDownloadUiState.Downloading
-    val readyUpdate = (downloadState as? UpdateDownloadUiState.ReadyToInstall)
-        ?.takeIf { item -> item.file.isFile }
+    var readyUpdate by remember { mutableStateOf<UpdateDownloadUiState.ReadyToInstall?>(null) }
     val installedVersion = remember { UpdateChecker.installedVersion(context) }
 
     val unknownSourcesLauncher = rememberLauncherForActivityResult(
@@ -253,7 +275,13 @@ fun AboutScreen(
         val apk = UpdateDownloadManager.takePendingUnknownSourcesApkIfInstallable(context)
         if (apk != null) UpdateDownloadManager.installApk(context, apk, lang)
     }
-    AboutUpdateDownloadEffect(context, lang, downloadState, unknownSourcesLauncher)
+    AboutUpdateDownloadEffect(
+        context = context,
+        lang = lang,
+        downloadState = downloadState,
+        unknownSourcesLauncher = unknownSourcesLauncher,
+        onVerifiedReadyChanged = { verified -> readyUpdate = verified }
+    )
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -321,6 +349,7 @@ private fun AboutScreenLayout(
             .fillMaxSize()
             .background(LoonBg)
             .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
     ) {
         CupertinoNavBar(
             title = AppStrings.get("settings_about_page", lang),
@@ -348,11 +377,12 @@ private fun AboutScreenList(
     state: AboutUpdateUiState,
     actions: AboutScreenActions
 ) {
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .bounceOverscroll(),
-        contentPadding = PaddingValues(top = 12.dp, bottom = 32.dp),
+        contentPadding = PaddingValues(top = 12.dp, bottom = 32.dp + navBarBottom),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         item {
@@ -452,7 +482,7 @@ private fun AboutUpdateCell(
                         )
                     }
                     Icon(
-                        imageVector = Icons.Default.ChevronRight,
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                         contentDescription = null,
                         tint = LoonChevronTint,
                         modifier = Modifier.size(16.dp)
@@ -675,20 +705,32 @@ private fun CoroutineScope.applyLogLevel(
     }
 }
 
-private fun CoroutineScope.resetCoreSafely(
-    context: Context,
+private fun resetCoreSafely(
+    appContext: Context,
     lang: String,
     onCoreReset: () -> Unit
 ) {
-    launch {
-        if (MihomoVpnService.vpnState.value.status != VpnState.Status.STOPPED) {
-            MihomoVpnService.stop(context)
-            withTimeoutOrNull(3_000L) {
-                MihomoVpnService.vpnState.first { state -> state.status == VpnState.Status.STOPPED }
+    if (!coreResetInProgress.compareAndSet(false, true)) return
+    coreResetScope.launch {
+        try {
+            if (MihomoVpnService.vpnState.value.status != VpnState.Status.STOPPED) {
+                MihomoVpnService.stop(appContext)
+                val stopped = withTimeoutOrNull(CORE_RESET_STOP_TIMEOUT_MS) {
+                    MihomoVpnService.vpnState.first { state -> state.status == VpnState.Status.STOPPED }
+                }
+                if (stopped == null) {
+                    CupertinoToast.show(
+                        AppStrings.get("core_reset_timeout_error", lang),
+                        isDestructive = true
+                    )
+                    return@launch
+                }
             }
+            withContext(Dispatchers.IO) { ClashCore.reset() }
+            onCoreReset()
+            CupertinoToast.show(AppStrings.get("core_reset_done", lang))
+        } finally {
+            coreResetInProgress.set(false)
         }
-        withContext(Dispatchers.IO) { ClashCore.reset() }
-        onCoreReset()
-        CupertinoToast.show(AppStrings.get("core_reset_done", lang))
     }
 }

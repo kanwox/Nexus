@@ -28,16 +28,24 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
@@ -46,8 +54,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -58,12 +66,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
@@ -73,9 +83,11 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -83,6 +95,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.github.kr328.clash.core.model.Proxy
 import com.github.kr328.clash.core.model.ProxyGroup
@@ -94,11 +107,13 @@ import com.github.mihomo.android.ui.components.CupertinoActivityIndicator
 import com.github.mihomo.android.ui.components.CupertinoGroupedSection
 import com.github.mihomo.android.ui.components.CupertinoIndentedDivider
 import com.github.mihomo.android.ui.components.CupertinoModalBottomSheet
+import com.github.mihomo.android.ui.components.CupertinoSearchBar
 import com.github.mihomo.android.ui.components.CupertinoSegmentedControl
 import com.github.mihomo.android.ui.components.CupertinoSwitchCell
 import com.github.mihomo.android.ui.components.IosHapticHelper
 import com.github.mihomo.android.ui.components.RemoteIcon
 import com.github.mihomo.android.ui.components.bounceOverscroll
+import com.github.mihomo.android.ui.components.iosFocusRing
 import com.github.mihomo.android.ui.components.iosPressable
 import com.github.mihomo.android.ui.components.LatencySlotState
 import com.github.mihomo.android.ui.components.rememberIosHaptic
@@ -259,6 +274,28 @@ internal fun sortIndexedProxies(
     }
 }
 
+internal fun filterIndexedProxies(
+    indexed: List<IndexedProxy>,
+    query: String,
+    availableOnly: Boolean,
+    delayCache: Map<String, SpeedTestState> = emptyMap(),
+    groupName: String = ""
+): List<IndexedProxy> {
+    val cleanQuery = query.trim()
+    if (cleanQuery.isEmpty() && !availableOnly) return indexed
+    return indexed.filter { item ->
+        val matchesQuery = cleanQuery.isEmpty() ||
+            item.proxy.name.contains(cleanQuery, ignoreCase = true) ||
+            item.proxy.type.contains(cleanQuery, ignoreCase = true)
+        if (!matchesQuery) return@filter false
+        if (!availableOnly) return@filter true
+        if (item.proxy.name.equals("DIRECT", ignoreCase = true)) return@filter true
+        val state = delayCache["$groupName:${item.proxy.name}"] ?: delayCache[item.proxy.name]
+        val d = state?.toLegacyDelay() ?: item.proxy.delay
+        d in 1..65534
+    }
+}
+
 internal fun proxyGridRowKey(
     groupName: String,
     cols: Int,
@@ -316,6 +353,8 @@ fun ProxiesScreen(
     val reduceMotion = LocalReduceMotion.current
     var showOptionsMenu by remember { mutableStateOf(false) }
     var nodeDetailTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var availableOnly by rememberSaveable { mutableStateOf(false) }
 
     val isListMode = display.currentViewMode == "LIST"
     val visibleGroups = remember(state.groups, state.groupMap) {
@@ -332,22 +371,43 @@ fun ProxiesScreen(
         else scrollState.groupRowState.animateScrollToItem(scrollTarget)
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(LoonBg).statusBarsPadding()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(LoonBg)
+            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+            .imePadding()
+    ) {
         ProxiesScreenHeader(
             lang = lang,
             isSorted = display.nodeSortMode != "DEFAULT",
             onOpenSettings = { haptic.lightTick(); showOptionsMenu = true }
         )
+        ProxiesQuickFilterBar(
+            searchQuery = searchQuery,
+            onSearchQueryChange = { next -> searchQuery = next },
+            availableOnly = availableOnly,
+            onToggleAvailableOnly = {
+                haptic.selection()
+                availableOnly = !availableOnly
+            },
+            lang = lang
+        )
         val bodyModifier = Modifier.fillMaxWidth().weight(1f)
         if (!isListMode) {
             ProxiesTabsModeContent(
                 visibleGroups, state, display, callbacks, scrollState, haptic, reduceMotion, lang,
+                searchQuery = searchQuery,
+                availableOnly = availableOnly,
                 onLongPressNode = { groupName, nodeName -> nodeDetailTarget = groupName to nodeName },
                 modifier = bodyModifier
             )
         } else {
             ProxiesListModeContent(
                 visibleGroups, state, display, callbacks, scrollState, haptic, reduceMotion, lang,
+                searchQuery = searchQuery,
+                availableOnly = availableOnly,
                 onLongPressNode = { groupName, nodeName -> nodeDetailTarget = groupName to nodeName },
                 modifier = bodyModifier
             )
@@ -394,6 +454,67 @@ private fun ProxiesScreenHeader(
                 tint = if (isSorted) IosBlue else LoonTextPrimary,
                 modifier = Modifier.size(20.dp)
             )
+        }
+    }
+}
+
+@Composable
+private fun ProxiesQuickFilterBar(
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    availableOnly: Boolean,
+    onToggleAvailableOnly: () -> Unit,
+    lang: String
+) {
+    val chipShape = RoundedCornerShape(LoonRadii.control)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        CupertinoSearchBar(
+            value = searchQuery,
+            onValueChange = onSearchQueryChange,
+            placeholder = AppStrings.get("proxies_search_placeholder", lang),
+            modifier = Modifier.weight(1f)
+        )
+        Surface(
+            modifier = Modifier
+                .heightIn(min = LoonSizes.touchTargetMin)
+                .clip(chipShape)
+                .border(
+                    width = 0.5.dp,
+                    color = if (availableOnly) IosBlue else LoonCardBorder,
+                    shape = chipShape
+                )
+                .iosPressable(
+                    pressedScale = 0.96f,
+                    focusShape = chipShape,
+                    onClick = onToggleAvailableOnly
+                )
+                .semantics {
+                    role = Role.Checkbox
+                    selected = availableOnly
+                },
+            shape = chipShape,
+            color = if (availableOnly) IosBlue else LoonCard
+        ) {
+            Box(
+                modifier = Modifier.padding(horizontal = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = AppStrings.get("proxies_filter_available_only", lang),
+                    color = if (availableOnly) LoonOnAccent else LoonTextPrimary,
+                    style = LoonTextStyles.callout().copy(
+                        fontWeight = if (availableOnly) FontWeight.SemiBold else FontWeight.Medium
+                    ),
+                    maxLines = 1
+                )
+            }
         }
     }
 }
@@ -501,6 +622,8 @@ private fun ProxiesTabsModeContent(
     haptic: IosHapticHelper,
     reduceMotion: Boolean,
     lang: String,
+    searchQuery: String,
+    availableOnly: Boolean,
     onLongPressNode: (String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -556,6 +679,8 @@ private fun ProxiesTabsModeContent(
                 haptic = haptic,
                 reduceMotion = reduceMotion,
                 lang = lang,
+                searchQuery = searchQuery,
+                availableOnly = availableOnly,
                 onLongPressNode = onLongPressNode
             )
         }
@@ -571,7 +696,8 @@ private fun GroupPillHealthCheckButton(
 ) {
     Box(
         modifier = Modifier
-            .sizeIn(minWidth = 36.dp, minHeight = 36.dp)
+            .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
+            .iosFocusRing(RoundedCornerShape(LoonRadii.control))
             .clickable(
                 enabled = !isTesting,
                 interactionSource = remember { MutableInteractionSource() },
@@ -613,9 +739,9 @@ private fun ProxiesGroupPill(
     val pillShape = RoundedCornerShape(LoonRadii.control)
 
     Surface(
-        modifier = Modifier.heightIn(min = 38.dp).clip(pillShape)
+        modifier = Modifier.heightIn(min = LoonSizes.touchTargetMin).clip(pillShape)
             .border(width = 0.5.dp, color = pillBorderColor, shape = pillShape)
-            .iosPressable(pressedScale = 0.95f, onClick = onSelect),
+            .iosPressable(pressedScale = 0.95f, focusShape = pillShape, onClick = onSelect),
         shape = pillShape,
         color = pillBg
     ) {
@@ -651,13 +777,15 @@ private fun ProxiesTabGroupPage(
     scrollState: ProxiesScrollState,
     haptic: IosHapticHelper,
     lang: String,
+    searchQuery: String,
+    availableOnly: Boolean,
     onLongPressNode: (String, String) -> Unit
 ) {
     val targetGroup = if (targetGroupName == state.selectedGroupName) state.currentGroup else state.groupMap[targetGroupName]
     val rawProxies = targetGroup?.proxies.orEmpty()
-    val proxies by remember(rawProxies, display.nodeSortMode, targetGroupName, state.delayCache) {
-        androidx.compose.runtime.derivedStateOf {
-            if (display.nodeSortMode == "DELAY") {
+    val proxies by remember(rawProxies, display.nodeSortMode, targetGroupName, state.delayCache, searchQuery, availableOnly) {
+        derivedStateOf {
+            val sorted = if (display.nodeSortMode == "DELAY") {
                 val scopedDelays = HashMap<String, SpeedTestState>(rawProxies.size * 2)
                 for (proxy in rawProxies) {
                     val scopedKey = "$targetGroupName:${proxy.name}"
@@ -668,6 +796,7 @@ private fun ProxiesTabGroupPage(
             } else {
                 sortIndexedProxies(rawProxies, display.nodeSortMode, emptyMap(), targetGroupName)
             }
+            filterIndexedProxies(sorted, searchQuery, availableOnly, state.delayCache, targetGroupName)
         }
     }
     val groupState = if (targetGroupName.isNotBlank()) {
@@ -675,20 +804,28 @@ private fun ProxiesTabGroupPage(
     } else scrollState.tabsListState
 
     if (proxies.isEmpty()) {
-        IosEmptyProxiesPlaceholder(
-            message = AppStrings.get(if (visibleGroups.isEmpty()) "proxies_empty_no_groups" else "proxies_empty_group", lang)
-        )
+        val emptyKey = when {
+            visibleGroups.isEmpty() -> "proxies_empty_no_groups"
+            searchQuery.isNotBlank() || availableOnly -> "no_nodes_matched"
+            else -> "proxies_empty_group"
+        }
+        IosEmptyProxiesPlaceholder(message = AppStrings.get(emptyKey, lang))
         return
     }
     val cols = display.nodeColumns.coerceIn(1, 3)
     val chunkedRows = remember(proxies, cols) { proxies.chunked(cols) }
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         state = groupState,
         modifier = Modifier.fillMaxSize().bounceOverscroll(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 115.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 115.dp + navBarBottom),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        itemsIndexed(items = chunkedRows, key = { _, row -> proxyGridRowKey(targetGroupName, cols, row.first()) }) { _, rowProxies ->
+        itemsIndexed(
+            items = chunkedRows,
+            key = { _, row -> proxyGridRowKey(targetGroupName, cols, row.first()) },
+            contentType = { _, _ -> "proxy_grid_row" }
+        ) { _, rowProxies ->
             ProxiesGridRow(
                 rowProxies, cols, targetGroupName, targetGroup?.now, state.delayCache, state.testingNodes,
                 haptic, callbacks.onSelectProxy, callbacks.onTestSingleNode, onLongPressNode
@@ -708,6 +845,8 @@ private fun ProxiesTabsAnimatedArea(
     haptic: IosHapticHelper,
     reduceMotion: Boolean,
     lang: String,
+    searchQuery: String,
+    availableOnly: Boolean,
     onLongPressNode: (String, String) -> Unit
 ) {
     AnimatedContent(
@@ -732,7 +871,8 @@ private fun ProxiesTabsAnimatedArea(
         label = "group_content_transition"
     ) { targetGroupName ->
         ProxiesTabGroupPage(
-            targetGroupName, visibleGroups, state, display, callbacks, scrollState, haptic, lang, onLongPressNode
+            targetGroupName, visibleGroups, state, display, callbacks, scrollState, haptic, lang,
+            searchQuery, availableOnly, onLongPressNode
         )
     }
 }
@@ -745,13 +885,13 @@ private fun androidx.compose.foundation.lazy.LazyListScope.proxyGroupListSection
     display: ProxiesDisplayConfig,
     callbacks: ProxiesCallbacks,
     scrollState: ProxiesScrollState,
+    chunkedRowsByGroup: Map<String, List<List<IndexedProxy>>>,
     haptic: IosHapticHelper,
     reduceMotion: Boolean,
     onLongPressNode: (String, String) -> Unit
 ) {
     val group = state.groupMap[groupName]
     val isExpanded = scrollState.expandedGroups[groupName] ?: false
-    val rawProxies = group?.proxies.orEmpty()
     val groupNow = group?.now.orEmpty()
     item(key = "grp_header_$groupName", contentType = "group_header") {
         LoonGroupHeaderCard(
@@ -767,9 +907,9 @@ private fun androidx.compose.foundation.lazy.LazyListScope.proxyGroupListSection
             )
         )
     }
-    if (!isExpanded || rawProxies.isEmpty()) return
-    // Only sort groups currently expanded so delay ticks don't sort collapsed groups.
-    val chunkedRows = sortIndexedProxies(rawProxies, display.nodeSortMode, state.delayCache, groupName).chunked(cols)
+    if (!isExpanded) return
+    val chunkedRows = chunkedRowsByGroup[groupName].orEmpty()
+    if (chunkedRows.isEmpty()) return
     itemsIndexed(
         items = chunkedRows,
         key = { _, row -> proxyGridRowKey(groupName, cols, row.first()) },
@@ -799,6 +939,8 @@ private fun ProxiesListModeContent(
     haptic: IosHapticHelper,
     reduceMotion: Boolean,
     lang: String,
+    searchQuery: String,
+    availableOnly: Boolean,
     onLongPressNode: (String, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -807,15 +949,41 @@ private fun ProxiesListModeContent(
             IosEmptyProxiesPlaceholder(message = AppStrings.get("proxies_empty_list_mode", lang))
         } else {
             val cols = display.nodeColumns.coerceIn(1, 3)
+            val chunkedRowsByGroup by remember(
+                visibleGroups,
+                state.groupMap,
+                display.nodeSortMode,
+                cols,
+                searchQuery,
+                availableOnly,
+                state.delayCache
+            ) {
+                derivedStateOf {
+                    buildMap<String, List<List<IndexedProxy>>> {
+                        for (groupName in visibleGroups) {
+                            if (scrollState.expandedGroups[groupName] == true) {
+                                val raw = state.groupMap[groupName]?.proxies.orEmpty()
+                                if (raw.isNotEmpty()) {
+                                    val sorted = sortIndexedProxies(raw, display.nodeSortMode, state.delayCache, groupName)
+                                    val filtered = filterIndexedProxies(sorted, searchQuery, availableOnly, state.delayCache, groupName)
+                                    put(groupName, filtered.chunked(cols))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
             LazyColumn(
                 state = scrollState.listModeState,
                 modifier = Modifier.fillMaxSize().bounceOverscroll(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 115.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 115.dp + navBarBottom),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 visibleGroups.forEach { groupName ->
                     proxyGroupListSection(
-                        groupName, cols, state, display, callbacks, scrollState, haptic, reduceMotion, onLongPressNode
+                        groupName, cols, state, display, callbacks, scrollState,
+                        chunkedRowsByGroup, haptic, reduceMotion, onLongPressNode
                     )
                 }
             }
@@ -1009,11 +1177,13 @@ private fun NodeDetailHistorySection(
                     items = history,
                     key = { index, item -> "${item.first}_$index" }
                 ) { _, (timeMs, delayMs) ->
+                    val compactLabel = AppStrings.get("proxies_latency_ms_compact", lang)
+                        .replace("{ms}", delayMs.toString())
                     val (color, label) = when {
                         delayMs <= 0 -> LoonDangerText to "×"
-                        delayMs <= 250 -> LoonSuccessText to "${delayMs}ms"
-                        delayMs <= 600 -> LoonWarningText to "${delayMs}ms"
-                        else -> LoonDangerText to "${delayMs}ms"
+                        delayMs <= 250 -> LoonSuccessText to compactLabel
+                        delayMs <= 600 -> LoonWarningText to compactLabel
+                        else -> LoonDangerText to compactLabel
                     }
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
@@ -1117,10 +1287,11 @@ private fun LoonGroupHeaderCard(
     modifier: Modifier = Modifier
 ) {
     val lang = LocalAppLanguage.current
+    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val currentOnHealthCheck by rememberUpdatedState(onHealthCheck)
     val standardType = remember(ui.groupType) { formatStandardGroupType(ui.groupType) }
     val chevronRotation by animateFloatAsState(
-        targetValue = if (ui.isExpanded) 90f else 0f,
+        targetValue = if (ui.isExpanded) (if (isRtl) -90f else 90f) else 0f,
         animationSpec = if (reduceMotion) {
             snap()
         } else {
@@ -1235,6 +1406,7 @@ private fun GroupHeaderRightSlot(
                 Box(
                     modifier = Modifier
                         .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
+                        .iosFocusRing(RoundedCornerShape(LoonRadii.control))
                         .clickable(
                             enabled = !isTesting,
                             interactionSource = remember { MutableInteractionSource() },
@@ -1272,7 +1444,7 @@ private fun GroupHeaderRightSlot(
         }
 
         Icon(
-            imageVector = Icons.Default.ChevronRight,
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
             contentDescription = if (isExpanded) {
                 AppStrings.get("collapse_desc", lang)
             } else {
@@ -1322,12 +1494,16 @@ private fun LoonProxyItemCard(
             .border(width = if (isSelected) 1.dp else 0.5.dp, color = borderColor, shape = cardShape)
             .iosPressable(
                 pressedScale = 0.97f,
+                focusShape = cardShape,
                 onLongClick = {
                     haptic.impact()
                     onLongPress()
                 },
                 onClick = onClick
-            ),
+            )
+            .semantics {
+                selected = isSelected
+            },
         color = cardBg,
         shape = cardShape
     ) {
@@ -1472,9 +1648,10 @@ private fun CupertinoLatencyText(
     Box(
         modifier = Modifier
             .defaultMinSize(
-                minWidth = if (compact) 36.dp else LoonSizes.touchTargetMin,
-                minHeight = if (compact) 28.dp else 36.dp
+                minWidth = LoonSizes.touchTargetMin,
+                minHeight = LoonSizes.touchTargetMin
             )
+            .iosFocusRing(RoundedCornerShape(LoonRadii.badge))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,

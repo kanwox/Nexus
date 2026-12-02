@@ -11,21 +11,28 @@ import android.os.Looper
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.compose.CameraXViewfinder
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.SurfaceRequest
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.view.PreviewView
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -40,7 +47,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -48,9 +54,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.github.mihomo.android.i18n.AppStrings
 import com.github.mihomo.android.i18n.LocalAppLanguage
+import com.github.mihomo.android.ui.components.CupertinoActivityIndicator
 import com.github.mihomo.android.ui.components.CupertinoButton
 import com.github.mihomo.android.ui.components.CupertinoGroupedSection
 import com.github.mihomo.android.ui.components.CupertinoNavBar
+import com.github.mihomo.android.ui.theme.IosBlue
 import com.github.mihomo.android.ui.theme.LoonBg
 import com.github.mihomo.android.ui.theme.LoonResponsiveContent
 import com.github.mihomo.android.ui.theme.LoonTextPrimary
@@ -244,6 +252,7 @@ fun QrScanScreen(
             .background(LoonBg)
             .statusBarsPadding()
             .navigationBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
     ) {
         CupertinoNavBar(
             title = AppStrings.get("qr_scan_title", lang),
@@ -336,6 +345,7 @@ private fun QrCameraContent(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val lang = LocalAppLanguage.current
 
     val latestOnResult by rememberUpdatedState(onResult)
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
@@ -352,53 +362,108 @@ private fun QrCameraContent(
             }
         }
     }
-    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var surfaceRequest by remember { mutableStateOf<SurfaceRequest?>(null) }
+    var cameraUnavailable by remember { mutableStateOf(false) }
 
-    AndroidView(
-        factory = { ctx ->
-            val previewView = PreviewView(ctx)
-            val providerFuture = ProcessCameraProvider.getInstance(ctx)
-            providerFuture.addListener(
-                {
-                    runCatching {
-                        val provider = providerFuture.get()
-                        if (disposed.get()) {
-                            provider.unbindAll()
-                            return@runCatching
-                        }
-                        cameraProvider = provider
-                        val preview = Preview.Builder().build().also { target ->
-                            target.setSurfaceProvider(previewView.surfaceProvider)
-                        }
-                        val analysis = ImageAnalysis.Builder()
-                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                            .build()
-                            .also { target ->
-                                target.setAnalyzer(analysisExecutor, analyzer)
-                            }
+    DisposableEffect(lifecycleOwner, context) {
+        var boundProvider: ProcessCameraProvider? = null
+        val mainExecutor = ContextCompat.getMainExecutor(context)
+        val providerFuture = ProcessCameraProvider.getInstance(context)
+        providerFuture.addListener(
+            {
+                runCatching {
+                    val provider = providerFuture.get()
+                    if (disposed.get()) {
                         provider.unbindAll()
-                        provider.bindToLifecycle(
-                            lifecycleOwner,
-                            CameraSelector.DEFAULT_BACK_CAMERA,
-                            preview,
-                            analysis
-                        )
+                        return@runCatching
                     }
-                },
-                ContextCompat.getMainExecutor(ctx)
-            )
-            previewView
-        },
-        modifier = modifier.fillMaxWidth()
-    )
+                    if (!provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)) {
+                        cameraUnavailable = true
+                        return@runCatching
+                    }
+                    boundProvider = provider
+                    val preview = Preview.Builder().build().also { target ->
+                        target.setSurfaceProvider(mainExecutor) { request ->
+                            if (!disposed.get()) {
+                                surfaceRequest = request
+                            } else {
+                                request.willNotProvideSurface()
+                            }
+                        }
+                    }
+                    val analysis = ImageAnalysis.Builder()
+                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                        .build()
+                        .also { target ->
+                            target.setAnalyzer(analysisExecutor, analyzer)
+                        }
+                    provider.unbindAll()
+                    provider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        preview,
+                        analysis
+                    )
+                }.onFailure {
+                    if (!disposed.get()) {
+                        cameraUnavailable = true
+                    }
+                }
+            },
+            mainExecutor
+        )
 
-    DisposableEffect(Unit) {
         onDispose {
             disposed.set(true)
+            surfaceRequest = null
             mainHandler.removeCallbacksAndMessages(null)
-            runCatching { cameraProvider?.unbindAll() }
-            cameraProvider = null
+            runCatching { boundProvider?.unbindAll() }
+            boundProvider = null
             analysisExecutor.shutdown()
+        }
+    }
+
+    val activeSurfaceRequest = surfaceRequest
+    when {
+        cameraUnavailable -> QrCameraUnavailableCard(lang = lang, modifier = modifier)
+        activeSurfaceRequest != null -> CameraXViewfinder(
+            surfaceRequest = activeSurfaceRequest,
+            modifier = modifier.fillMaxWidth()
+        )
+        else -> Box(
+            modifier = modifier.fillMaxWidth(),
+            contentAlignment = Alignment.Center
+        ) {
+            CupertinoActivityIndicator(color = IosBlue)
+        }
+    }
+}
+
+@Composable
+private fun QrCameraUnavailableCard(
+    lang: String,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 48.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        CupertinoGroupedSection {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = AppStrings.get("qr_camera_unavailable", lang),
+                    color = LoonTextPrimary,
+                    style = LoonTextStyles.body(),
+                    textAlign = TextAlign.Center
+                )
+            }
         }
     }
 }

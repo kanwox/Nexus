@@ -14,15 +14,23 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -39,6 +47,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -110,8 +119,7 @@ private fun AppRoutingMoreAction(
         modifier = Modifier
             .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
             .clip(CircleShape)
-            .iosFocusRing(CircleShape)
-            .iosPressable {
+            .iosPressable(focusShape = CircleShape) {
                 haptic.selection()
                 onClick()
             },
@@ -156,12 +164,15 @@ fun AppRoutingScreen(
     val lang = LocalAppLanguage.current
     val haptic = rememberIosHaptic()
 
-    var searchQuery by remember { mutableStateOf("") }
-    var showSystemApps by remember { mutableStateOf(false) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var showSystemApps by rememberSaveable { mutableStateOf(false) }
     var showActionSheet by remember { mutableStateOf(false) }
 
-    val displayApps = remember(apps, showSystemApps, searchQuery, selectedPackages) {
-        filterAndSortApps(apps, showSystemApps, searchQuery, selectedPackages)
+    // Freeze the initial selected-first sort order while toggling individual apps so rows never
+    // jump out from under the user's finger.
+    val frozenSortSelection = remember(apps, showSystemApps, currentMode) { selectedPackages }
+    val displayApps = remember(apps, showSystemApps, searchQuery, frozenSortSelection) {
+        filterAndSortApps(apps, showSystemApps, searchQuery, frozenSortSelection)
     }
 
     Column(
@@ -169,6 +180,8 @@ fun AppRoutingScreen(
             .fillMaxSize()
             .background(LoonBg)
             .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+            .imePadding()
     ) {
         CupertinoNavBar(
             title = AppStrings.get("shortcut_routing", lang),
@@ -248,11 +261,12 @@ private fun AppRoutingListContent(
     onModeChanged: (PerAppProxyMode) -> Unit,
     onTogglePackage: (String) -> Unit
 ) {
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .bounceOverscroll(),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 32.dp)
+        contentPadding = PaddingValues(top = 4.dp, bottom = 32.dp + navBarBottom)
     ) {
         item {
             AppRoutingModeSection(

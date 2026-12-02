@@ -1,3 +1,5 @@
+@file:Suppress("InjectDispatcher")
+
 package com.github.mihomo.android.ui.screens
 
 import androidx.compose.foundation.background
@@ -7,15 +9,23 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -23,18 +33,23 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -42,18 +57,26 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.github.mihomo.android.data.DnsRecord
 import com.github.mihomo.android.data.DnsRepository
+import com.github.mihomo.android.data.MihomoApi
+import com.github.mihomo.android.data.SettingsManager
 import com.github.mihomo.android.i18n.AppStrings
 import com.github.mihomo.android.i18n.LocalAppLanguage
+import com.github.mihomo.android.service.MihomoVpnService
+import com.github.mihomo.android.service.VpnState
 import com.github.mihomo.android.ui.components.CupertinoActionSheet
 import com.github.mihomo.android.ui.components.CupertinoActionSheetItem
+import com.github.mihomo.android.ui.components.CupertinoActivityIndicator
+import com.github.mihomo.android.ui.components.CupertinoButton
+import com.github.mihomo.android.ui.components.CupertinoButtonStyle
+import com.github.mihomo.android.ui.components.CupertinoGroupedSection
 import com.github.mihomo.android.ui.components.CupertinoModalBottomSheet
 import com.github.mihomo.android.ui.components.CupertinoNavBar
 import com.github.mihomo.android.ui.components.CupertinoSearchBar
+import com.github.mihomo.android.ui.components.CupertinoTextField
 import com.github.mihomo.android.ui.components.CupertinoToast
+import com.github.mihomo.android.ui.components.IosHapticHelper
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.components.cupertinoGroupedItems
-import com.github.mihomo.android.ui.components.iosFocusRing
-import com.github.mihomo.android.ui.components.IosHapticHelper
 import com.github.mihomo.android.ui.components.iosPressable
 import com.github.mihomo.android.ui.components.rememberClipboardCopy
 import com.github.mihomo.android.ui.components.rememberIosHaptic
@@ -72,9 +95,31 @@ import com.github.mihomo.android.ui.theme.LoonTextSecondary
 import com.github.mihomo.android.ui.theme.LoonTextStyles
 import com.github.mihomo.android.ui.theme.LoonWarningText
 import com.github.mihomo.android.ui.theme.RoundedCornerShape
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+
+private val dnsDebugToggleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+private data class DnsDiagnosticsState(
+    val queryDomain: String,
+    val queryResult: String?,
+    val isQuerying: Boolean,
+    val isFlushing: Boolean,
+    val isVpnRunning: Boolean
+)
+
+private data class DnsDiagnosticsCallbacks(
+    val onQueryDomainChange: (String) -> Unit,
+    val onRunQuery: () -> Unit,
+    val onFlushDnsCache: () -> Unit,
+    val onFlushFakeIpCache: () -> Unit
+)
 
 private fun filterDnsRecords(records: List<DnsRecord>, searchQuery: String): List<DnsRecord> {
     if (searchQuery.isBlank()) return records
@@ -111,6 +156,93 @@ private fun DnsClearConfirmSheet(
 }
 
 @Composable
+private fun DnsTemporaryDebugLogEffect(isVpnRunning: Boolean) {
+    val context = LocalContext.current
+    // Temporarily elevate core log-level to debug while viewing live DNS queries, restoring on exit.
+    DisposableEffect(isVpnRunning, context) {
+        if (!isVpnRunning) {
+            onDispose {}
+        } else {
+            val configuredLevel = SettingsManager(context).logLevel
+            val needsTemporaryDebug = !configuredLevel.equals("debug", ignoreCase = true)
+            if (needsTemporaryDebug) {
+                dnsDebugToggleScope.launch {
+                    MihomoApi.patchConfigs(mapOf("log-level" to "debug"))
+                }
+            }
+            onDispose {
+                if (needsTemporaryDebug) {
+                    dnsDebugToggleScope.launch {
+                        MihomoApi.patchConfigs(mapOf("log-level" to configuredLevel))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun rememberDnsDiagnostics(
+    isVpnRunning: Boolean,
+    lang: String
+): Pair<DnsDiagnosticsState, DnsDiagnosticsCallbacks> {
+    val scope = rememberCoroutineScope()
+    var queryDomain by rememberSaveable { mutableStateOf("") }
+    var queryResult by remember { mutableStateOf<String?>(null) }
+    var isQuerying by remember { mutableStateOf(false) }
+    var isFlushing by remember { mutableStateOf(false) }
+
+    val state = DnsDiagnosticsState(
+        queryDomain = queryDomain,
+        queryResult = queryResult,
+        isQuerying = isQuerying,
+        isFlushing = isFlushing,
+        isVpnRunning = isVpnRunning
+    )
+    val callbacks = DnsDiagnosticsCallbacks(
+        onQueryDomainChange = { next -> queryDomain = next },
+        onRunQuery = {
+            val target = queryDomain.trim()
+            if (target.isNotEmpty() && !isQuerying) {
+                scope.launch {
+                    isQuerying = true
+                    queryResult = withContext(Dispatchers.IO) { MihomoApi.queryDns(target) }
+                        ?: AppStrings.get("core_not_running", lang)
+                    isQuerying = false
+                }
+            }
+        },
+        onFlushDnsCache = {
+            if (!isFlushing) {
+                scope.launch {
+                    isFlushing = true
+                    val ok = withContext(Dispatchers.IO) { MihomoApi.flushDnsCache() }
+                    isFlushing = false
+                    CupertinoToast.show(
+                        AppStrings.get(if (ok) "dns_flush_done" else "core_not_running", lang),
+                        isDestructive = !ok
+                    )
+                }
+            }
+        },
+        onFlushFakeIpCache = {
+            if (!isFlushing) {
+                scope.launch {
+                    isFlushing = true
+                    val ok = withContext(Dispatchers.IO) { MihomoApi.flushFakeIpCache() }
+                    isFlushing = false
+                    CupertinoToast.show(
+                        AppStrings.get(if (ok) "dns_flush_done" else "core_not_running", lang),
+                        isDestructive = !ok
+                    )
+                }
+            }
+        }
+    )
+    return state to callbacks
+}
+
+@Composable
 fun DnsScreen(
     onNavigateToSettings: (() -> Unit)? = null,
     onBack: () -> Unit
@@ -119,8 +251,16 @@ fun DnsScreen(
     val copyToClipboard = rememberClipboardCopy()
     val haptic = rememberIosHaptic()
     val records by DnsRepository.recordsFlow.collectAsStateWithLifecycle()
+    val vpnState by MihomoVpnService.vpnState.collectAsStateWithLifecycle()
+    val isVpnRunning = vpnState.status == VpnState.Status.RUNNING
 
-    var searchQuery by remember { mutableStateOf("") }
+    DnsTemporaryDebugLogEffect(isVpnRunning = isVpnRunning)
+    val (diagnosticsState, diagnosticsCallbacks) = rememberDnsDiagnostics(
+        isVpnRunning = isVpnRunning,
+        lang = lang
+    )
+
+    var searchQuery by rememberSaveable { mutableStateOf("") }
     var showClearActionSheet by remember { mutableStateOf(false) }
     var activeDetailRecordId by remember { mutableStateOf<Long?>(null) }
     val activeDetailRecord = remember(records, activeDetailRecordId) {
@@ -132,7 +272,14 @@ fun DnsScreen(
     }
     val filteredRecords = remember(records, searchQuery) { filterDnsRecords(records, searchQuery) }
 
-    Column(modifier = Modifier.fillMaxSize().background(LoonBg).statusBarsPadding()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(LoonBg)
+            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+            .imePadding()
+    ) {
         DnsScreenNavBar(
             lang = lang,
             hasRecords = records.isNotEmpty(),
@@ -146,6 +293,8 @@ fun DnsScreen(
                 searchQuery = searchQuery,
                 filteredRecords = filteredRecords,
                 timeFormat = timeFormat,
+                diagnosticsState = diagnosticsState,
+                diagnosticsCallbacks = diagnosticsCallbacks,
                 onSearchQueryChange = { query -> searchQuery = query },
                 onSelectRecord = { id -> haptic.lightTick(); activeDetailRecordId = id }
             )
@@ -188,8 +337,7 @@ private fun DnsScreenNavBar(
                         modifier = Modifier
                             .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                             .clip(CircleShape)
-                            .iosFocusRing(CircleShape)
-                            .iosPressable {
+                            .iosPressable(focusShape = CircleShape) {
                                 haptic.lightTick()
                                 onNavigateToSettings()
                             },
@@ -209,8 +357,7 @@ private fun DnsScreenNavBar(
                         modifier = Modifier
                             .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                             .clip(actionShape)
-                            .iosFocusRing(actionShape)
-                            .iosPressable(onClick = onOpenClearSheet)
+                            .iosPressable(focusShape = actionShape, onClick = onOpenClearSheet)
                             .padding(horizontal = LoonSpacing.sm),
                         contentAlignment = Alignment.Center
                     ) {
@@ -227,19 +374,109 @@ private fun DnsScreenNavBar(
 }
 
 @Composable
+private fun DnsDiagnosticsCard(
+    lang: String,
+    state: DnsDiagnosticsState,
+    callbacks: DnsDiagnosticsCallbacks
+) {
+    CupertinoGroupedSection {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CupertinoTextField(
+                    value = state.queryDomain,
+                    onValueChange = callbacks.onQueryDomainChange,
+                    placeholder = AppStrings.get("dns_query_placeholder", lang),
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                Box(
+                    modifier = Modifier
+                        .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
+                        .clip(RoundedCornerShape(LoonRadii.control))
+                        .background(IosBlue.copy(alpha = 0.14f))
+                        .iosPressable(
+                            enabled = state.isVpnRunning && state.queryDomain.isNotBlank() && !state.isQuerying,
+                            focusShape = RoundedCornerShape(LoonRadii.control),
+                            onClick = callbacks.onRunQuery
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (state.isQuerying) {
+                        CupertinoActivityIndicator(size = 16.dp, color = IosBlue)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = AppStrings.get("dns_query_placeholder", lang),
+                            tint = LoonInfoText,
+                            modifier = Modifier.size(LoonSizes.icon)
+                        )
+                    }
+                }
+            }
+            if (!state.queryResult.isNullOrBlank()) {
+                Text(
+                    text = state.queryResult,
+                    color = LoonTextPrimary,
+                    style = LoonTextStyles.mono(),
+                    maxLines = 6,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(LoonRadii.control))
+                        .background(LoonBg)
+                        .padding(10.dp)
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                CupertinoButton(
+                    text = AppStrings.get("dns_flush_cache", lang),
+                    onClick = callbacks.onFlushDnsCache,
+                    style = CupertinoButtonStyle.Tinted,
+                    enabled = state.isVpnRunning && !state.isFlushing,
+                    modifier = Modifier.weight(1f)
+                )
+                CupertinoButton(
+                    text = AppStrings.get("dns_flush_fakeip", lang),
+                    onClick = callbacks.onFlushFakeIpCache,
+                    style = CupertinoButtonStyle.Tinted,
+                    enabled = state.isVpnRunning && !state.isFlushing,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+}
+
+@Suppress("LongParameterList")
+@Composable
 private fun DnsRecordsList(
     lang: String,
     searchQuery: String,
     filteredRecords: List<DnsRecord>,
     timeFormat: DateTimeFormatter,
+    diagnosticsState: DnsDiagnosticsState,
+    diagnosticsCallbacks: DnsDiagnosticsCallbacks,
     onSearchQueryChange: (String) -> Unit,
     onSelectRecord: (Long) -> Unit
 ) {
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .bounceOverscroll(),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
+        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp + navBarBottom)
     ) {
         item(key = "dns_search_bar") {
             Box(
@@ -253,6 +490,16 @@ private fun DnsRecordsList(
                     placeholder = AppStrings.get("search_placeholder", lang)
                 )
             }
+        }
+
+        item(key = "dns_diagnostics_card") {
+            Spacer(modifier = Modifier.height(6.dp))
+            DnsDiagnosticsCard(
+                lang = lang,
+                state = diagnosticsState,
+                callbacks = diagnosticsCallbacks
+            )
+            Spacer(modifier = Modifier.height(8.dp))
         }
 
         if (filteredRecords.isEmpty()) {
@@ -412,9 +659,8 @@ private fun DnsCopyableFieldCard(
             .fillMaxWidth()
             .heightIn(min = LoonSizes.touchTargetMin)
             .clip(cardShape)
-            .iosFocusRing(cardShape)
             .background(LoonBg)
-            .iosPressable(onClick = onCopy)
+            .iosPressable(focusShape = cardShape, onClick = onCopy)
             .padding(horizontal = 14.dp, vertical = LoonSpacing.md),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
@@ -448,7 +694,8 @@ private fun DnsDetailMetadataGrid(
         record.isCacheHit -> AppStrings.get("dns_cache_badge", lang).ifBlank {
             AppStrings.get("dns_cache_hit", lang)
         } to LoonSuccessText
-        record.latencyMs > 0 -> "${record.latencyMs}ms" to LoonTextPrimary
+        record.latencyMs > 0 -> AppStrings.get("proxies_latency_ms_compact", lang)
+            .replace("{ms}", record.latencyMs.toString()) to LoonTextPrimary
         else -> "--" to LoonTextSecondary
     }
     val resolvedLatencyText = if (record.isCacheHit) AppStrings.get("dns_cache_hit", lang) else latencyText
@@ -573,7 +820,7 @@ private fun DnsRecordCell(
 
             Text(
                 text = formattedTime,
-                color = LoonTextMuted,
+                color = LoonTextSecondary,
                 style = LoonTextStyles.subtitle()
             )
         }
@@ -585,7 +832,7 @@ private fun DnsRecordLatencyBadge(record: DnsRecord, lang: String) {
     when {
         record.isResolving -> Text(
             text = AppStrings.get("dns_resolving", lang),
-            color = LoonTextMuted,
+            color = LoonTextSecondary,
             style = LoonTextStyles.subtitle()
         )
         record.isCacheHit -> Text(
@@ -594,7 +841,8 @@ private fun DnsRecordLatencyBadge(record: DnsRecord, lang: String) {
             style = LoonTextStyles.subtitle().copy(fontWeight = FontWeight.Medium)
         )
         record.latencyMs > 0 -> Text(
-            text = "${record.latencyMs}ms",
+            text = AppStrings.get("proxies_latency_ms_compact", lang)
+                .replace("{ms}", record.latencyMs.toString()),
             color = if (record.latencyMs > 100) LoonWarningText else LoonTextSecondary,
             style = LoonTextStyles.subtitle()
         )

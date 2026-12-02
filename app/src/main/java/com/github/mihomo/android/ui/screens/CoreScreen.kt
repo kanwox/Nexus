@@ -3,6 +3,7 @@
 package com.github.mihomo.android.ui.screens
 
 import android.content.Context
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,12 +12,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Dns
@@ -88,6 +96,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -98,7 +107,7 @@ private val RuleProviderIcon: ImageVector = Icons.Default.Dns
 @Composable
 private fun CorePollingEffect(
     isRunning: Boolean,
-    apiVersion: String?,
+    initialApiVersion: String?,
     refreshProviders: () -> Unit,
     onMemoryUpdated: (Long?) -> Unit,
     onApiVersionUpdated: (String) -> Unit
@@ -110,15 +119,19 @@ private fun CorePollingEffect(
             return@LaunchedEffect
         }
         refreshProviders()
+        var resolvedVersion = initialApiVersion
         lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (isActive) {
                 val (mem, ver) = withContext(Dispatchers.IO) {
                     val fetchedMem = MihomoApi.memoryInuse()
-                    val fetchedVer = if (apiVersion == null) MihomoApi.version() else apiVersion
+                    val fetchedVer = resolvedVersion ?: MihomoApi.version()
                     fetchedMem to fetchedVer
                 }
                 onMemoryUpdated(mem)
-                if (ver != null) onApiVersionUpdated(ver)
+                if (ver != null && ver != resolvedVersion) {
+                    resolvedVersion = ver
+                    onApiVersionUpdated(ver)
+                }
                 delay(3000L)
             }
         }
@@ -166,15 +179,17 @@ private data class CoreScreenUiData(
     val startedAtMs: Long,
     val totalTraffic: State<Pair<String, String>>,
     val geoFiles: List<GeoFileInfo>,
+    val geoBuildEpochs: Map<String, Long>,
     val updatingGeo: String?,
     val exportingDiagnostics: Boolean,
-    val ranking: List<Triple<String, Long, Long>>,
+    val forcingGc: Boolean,
     val proxyProviders: List<MihomoApi.ApiProvider>,
     val ruleProviders: List<MihomoApi.ApiProvider>,
     val updatingNames: List<String>
 )
 
 private data class CoreScreenCallbacks(
+    val onForceGc: () -> Unit,
     val onUpdateGeo: (GeoFileInfo) -> Unit,
     val onExportDiagnostics: () -> Unit,
     val onUpdateProvider: (String, Boolean) -> Unit
@@ -199,11 +214,45 @@ private class CoreScreenState(
     var ruleProviders by mutableStateOf<List<MihomoApi.ApiProvider>>(emptyList())
     val updatingNames = mutableStateListOf<String>()
     var geoFiles by mutableStateOf<List<GeoFileInfo>>(emptyList())
+    var geoBuildEpochs by mutableStateOf<Map<String, Long>>(emptyMap())
     var updatingGeo by mutableStateOf<String?>(null)
     var exportingDiagnostics by mutableStateOf(false)
+    var forcingGc by mutableStateOf(false)
 
     fun refreshGeoFiles() {
-        scope.launch { geoFiles = withContext(Dispatchers.IO) { GeoDataManager.geoFiles(context) } }
+        scope.launch {
+            val (files, epochs) = withContext(Dispatchers.IO) {
+                val list = GeoDataManager.geoFiles(context)
+                val map = buildMap {
+                    list.forEach { info ->
+                        if (info.fileName == GeoFile.GeoIpMetadb.fileName) {
+                            GeoDataManager.readGeoIpBuildEpochMillis(File(info.absolutePath))?.let { epoch ->
+                                put(info.fileName, epoch)
+                            }
+                        }
+                    }
+                }
+                list to map
+            }
+            geoFiles = files
+            geoBuildEpochs = epochs
+        }
+    }
+
+    fun forceGc() {
+        if (forcingGc) return
+        scope.launch {
+            forcingGc = true
+            val updatedMem = withContext(Dispatchers.IO) {
+                ClashCore.forceGcSafely()
+                MihomoApi.memoryInuse()
+            }
+            if (updatedMem != null) {
+                memoryBytes = updatedMem
+            }
+            forcingGc = false
+            CupertinoToast.show(AppStrings.get("core_force_gc_done", lang))
+        }
     }
 
     fun refreshProviders() {
@@ -244,7 +293,6 @@ fun CoreScreen(onBack: () -> Unit) {
     val startedAtMs by remember { derivedStateOf { vpnState.value.startedAtMs } }
     val totalTraffic = remember { derivedStateOf { vpnState.value.totalUp to vpnState.value.totalDown } }
     val connectionsCount by RequestRepository.activeCountFlow.collectAsStateWithLifecycle()
-    val records by RequestRepository.recordsFlow.collectAsStateWithLifecycle()
     val state = remember(scope, context, lang) { CoreScreenState(scope, context, lang) }
 
     LaunchedEffect(state) {
@@ -253,15 +301,20 @@ fun CoreScreen(onBack: () -> Unit) {
     }
     CorePollingEffect(
         isRunning = isRunning,
-        apiVersion = state.apiVersion,
+        initialApiVersion = state.apiVersion,
         refreshProviders = state::refreshProviders,
         onMemoryUpdated = { mem -> state.memoryBytes = mem },
         onApiVersionUpdated = { ver -> state.apiVersion = ver }
     )
 
-    val ranking = remember(records) { RequestRepository.topHostsByTraffic(5) }
     val versionDisplay = state.apiVersion ?: runningCoreVersion.ifBlank { state.fallbackVersion.ifBlank { "\u2014" } }
-    Column(modifier = Modifier.fillMaxSize().background(LoonBg).statusBarsPadding()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(LoonBg)
+            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+    ) {
         CupertinoNavBar(title = AppStrings.get("core_title", lang), showBackButton = true, onBack = onBack)
         LoonResponsiveContent {
             CoreScreenList(
@@ -274,14 +327,16 @@ fun CoreScreen(onBack: () -> Unit) {
                     startedAtMs = startedAtMs,
                     totalTraffic = totalTraffic,
                     geoFiles = state.geoFiles,
+                    geoBuildEpochs = state.geoBuildEpochs,
                     updatingGeo = state.updatingGeo,
                     exportingDiagnostics = state.exportingDiagnostics,
-                    ranking = ranking,
+                    forcingGc = state.forcingGc,
                     proxyProviders = state.proxyProviders,
                     ruleProviders = state.ruleProviders,
                     updatingNames = state.updatingNames
                 ),
                 callbacks = CoreScreenCallbacks(
+                    onForceGc = state::forceGc,
                     onUpdateGeo = { info ->
                         launchGeoFileUpdate(scope, context, info, lang, { next -> state.updatingGeo = next }, state::refreshGeoFiles)
                     },
@@ -310,11 +365,20 @@ private fun launchDiagnosticsExport(
         }
         onBusyChanged(false)
         when (result) {
-            is DiagnosticsExporter.DiagnosticsExportResult.Success ->
+            is DiagnosticsExporter.DiagnosticsExportResult.Success -> {
                 CupertinoToast.show(
                     AppStrings.get("diagnostics_export_success", lang)
                         .replace("{path}", result.file.name)
                 )
+                runCatching {
+                    val shareIntent = DiagnosticsExporter.createShareIntent(context, result.file)
+                    val chooser = Intent.createChooser(
+                        shareIntent,
+                        AppStrings.get("diagnostics_export", lang)
+                    )
+                    context.startActivity(chooser)
+                }
+            }
             is DiagnosticsExporter.DiagnosticsExportResult.Failure ->
                 CupertinoToast.show(
                     AppStrings.get("diagnostics_export_failed", lang)
@@ -330,11 +394,12 @@ private fun CoreScreenList(
     data: CoreScreenUiData,
     callbacks: CoreScreenCallbacks
 ) {
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .bounceOverscroll(),
-        contentPadding = PaddingValues(top = 8.dp, bottom = 32.dp),
+        contentPadding = PaddingValues(top = 8.dp, bottom = 32.dp + navBarBottom),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         if (!data.isRunning) {
@@ -353,13 +418,16 @@ private fun CoreScreenList(
                 connectionsCount = data.connectionsCount,
                 memoryBytes = data.memoryBytes,
                 startedAtMs = data.startedAtMs,
-                totalTraffic = data.totalTraffic
+                totalTraffic = data.totalTraffic,
+                forcingGc = data.forcingGc,
+                onForceGc = callbacks.onForceGc
             )
         }
         item {
             GeoDatabaseSection(
                 lang = data.lang,
                 geoFiles = data.geoFiles,
+                geoBuildEpochs = data.geoBuildEpochs,
                 updatingGeo = data.updatingGeo,
                 exportingDiagnostics = data.exportingDiagnostics,
                 onUpdateGeo = callbacks.onUpdateGeo,
@@ -367,7 +435,7 @@ private fun CoreScreenList(
             )
         }
         item {
-            CoreRankingSection(lang = data.lang, ranking = data.ranking)
+            CoreTopHostsSection(lang = data.lang)
         }
         item {
             CoreProvidersSection(
@@ -408,7 +476,9 @@ private fun CoreVitalsSection(
     connectionsCount: Int,
     memoryBytes: Long?,
     startedAtMs: Long,
-    totalTraffic: State<Pair<String, String>>
+    totalTraffic: State<Pair<String, String>>,
+    forcingGc: Boolean,
+    onForceGc: () -> Unit
 ) {
     CupertinoGroupedSection(title = AppStrings.get("core_title", lang)) {
         InfoRow(AppStrings.get("core_version", lang), versionDisplay)
@@ -426,6 +496,13 @@ private fun CoreVitalsSection(
         UptimeInfoRow(startedAtMs = startedAtMs, isRunning = isRunning, lang = lang)
         CupertinoDivider()
         TotalTrafficInfoRow(totalTraffic = totalTraffic, lang = lang)
+        CupertinoDivider()
+        CupertinoCell(
+            title = AppStrings.get("core_force_gc", lang),
+            value = if (forcingGc) "\u2026" else "",
+            showChevron = false,
+            onClick = onForceGc
+        )
     }
 }
 
@@ -433,6 +510,7 @@ private fun CoreVitalsSection(
 private fun GeoDatabaseSection(
     lang: String,
     geoFiles: List<GeoFileInfo>,
+    geoBuildEpochs: Map<String, Long>,
     updatingGeo: String?,
     exportingDiagnostics: Boolean,
     onUpdateGeo: (GeoFileInfo) -> Unit,
@@ -446,26 +524,26 @@ private fun GeoDatabaseSection(
                 if (index > 0) CupertinoDivider()
                 GeoFileRow(
                     info = info,
+                    buildEpochMs = geoBuildEpochs[info.fileName],
                     updating = updatingGeo == info.fileName,
                     onUpdate = { onUpdateGeo(info) }
                 )
             }
-            CupertinoDivider()
-            CupertinoCell(
-                title = AppStrings.get("diagnostics_export", lang),
-                value = if (exportingDiagnostics) "\u2026" else "",
-                showChevron = false,
-                onClick = onExportDiagnostics
-            )
         }
+        CupertinoDivider()
+        CupertinoCell(
+            title = AppStrings.get("diagnostics_export", lang),
+            value = if (exportingDiagnostics) "\u2026" else "",
+            showChevron = false,
+            onClick = onExportDiagnostics
+        )
     }
 }
 
 @Composable
-private fun CoreRankingSection(
-    lang: String,
-    ranking: List<Triple<String, Long, Long>>
-) {
+private fun CoreTopHostsSection(lang: String) {
+    val records by RequestRepository.recordsFlow.collectAsStateWithLifecycle()
+    val ranking = remember(records) { RequestRepository.topHostsByTraffic(5) }
     CupertinoGroupedSection(title = AppStrings.get("core_traffic_ranking", lang)) {
         if (ranking.isEmpty()) {
             InfoRow(AppStrings.get("core_ranking_empty", lang), "")
@@ -488,7 +566,9 @@ private fun CoreRankingSection(
                         modifier = Modifier.weight(1f)
                     )
                     Text(
-                        text = "\u2191 ${trafficString(up)}  \u2193 ${trafficString(down)}",
+                        text = AppStrings.get("traffic_up_down", lang)
+                            .replace("{up}", trafficString(up))
+                            .replace("{down}", trafficString(down)),
                         color = LoonTextSecondary,
                         style = LoonTextStyles.callout()
                     )
@@ -581,6 +661,7 @@ private fun InfoRow(label: String, value: String) {
 @Composable
 private fun GeoFileRow(
     info: GeoFileInfo,
+    buildEpochMs: Long?,
     updating: Boolean,
     onUpdate: () -> Unit
 ) {
@@ -589,8 +670,22 @@ private fun GeoFileRow(
     val dateFormat = remember(locale) {
         DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", locale).withZone(ZoneId.systemDefault())
     }
+    val buildDateFormat = remember(locale) {
+        DateTimeFormatter.ofPattern("yyyy-MM-dd", locale).withZone(ZoneId.systemDefault())
+    }
     val formattedTime = remember(info.lastModifiedMs, dateFormat) {
         dateFormat.format(Instant.ofEpochMilli(info.lastModifiedMs))
+    }
+    val buildDateText = remember(buildEpochMs, buildDateFormat, lang) {
+        buildEpochMs?.let { epoch ->
+            val dateStr = buildDateFormat.format(Instant.ofEpochMilli(epoch))
+            val template = AppStrings.get("core_geo_build_date", lang)
+            when {
+                template.contains("{date}") -> template.replace("{date}", dateStr)
+                template.contains("{time}") -> template.replace("{time}", dateStr)
+                else -> "$template: $dateStr"
+            }
+        }
     }
 
     Row(
@@ -619,6 +714,15 @@ private fun GeoFileRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (buildDateText != null) {
+                Text(
+                    text = buildDateText,
+                    color = LoonTextSecondary,
+                    style = LoonTextStyles.subtitle(),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
         if (updating) {
             CupertinoActivityIndicator(
@@ -660,7 +764,12 @@ private fun TotalTrafficInfoRow(
     lang: String
 ) {
     val (up, down) = totalTraffic.value
-    InfoRow(AppStrings.get("core_total_traffic", lang), "\u2191 $up   \u2193 $down")
+    InfoRow(
+        AppStrings.get("core_total_traffic", lang),
+        AppStrings.get("traffic_up_down", lang)
+            .replace("{up}", up)
+            .replace("{down}", down)
+    )
 }
 
 @Composable

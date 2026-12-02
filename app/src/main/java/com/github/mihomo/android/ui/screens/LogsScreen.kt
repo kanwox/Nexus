@@ -11,15 +11,27 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.filled.ContentCopy
@@ -27,12 +39,14 @@ import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,15 +73,17 @@ import com.github.mihomo.android.ui.components.CupertinoToast
 import com.github.mihomo.android.ui.components.IosHapticHelper
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.components.cupertinoGroupedItems
-import com.github.mihomo.android.ui.components.iosFocusRing
 import com.github.mihomo.android.ui.components.iosPressable
 import com.github.mihomo.android.ui.components.rememberClipboardCopy
 import com.github.mihomo.android.ui.components.rememberIosHaptic
+import com.github.mihomo.android.ui.theme.LocalWindowWidthClass
 import com.github.mihomo.android.ui.theme.LoonBg
+import com.github.mihomo.android.ui.theme.LoonCard
 import com.github.mihomo.android.ui.theme.LoonDangerText
 import com.github.mihomo.android.ui.theme.LoonInfoText
 import com.github.mihomo.android.ui.theme.LoonRadii
 import com.github.mihomo.android.ui.theme.LoonResponsiveContent
+import com.github.mihomo.android.ui.theme.LoonSeparator
 import com.github.mihomo.android.ui.theme.LoonSizes
 import com.github.mihomo.android.ui.theme.LoonTextMuted
 import com.github.mihomo.android.ui.theme.LoonTextPrimary
@@ -75,6 +91,7 @@ import com.github.mihomo.android.ui.theme.LoonTextSecondary
 import com.github.mihomo.android.ui.theme.LoonTextStyles
 import com.github.mihomo.android.ui.theme.LoonWarningText
 import com.github.mihomo.android.ui.theme.RoundedCornerShape
+import com.github.mihomo.android.ui.theme.WindowWidthClass
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -196,8 +213,6 @@ private fun buildLogsExportFilename(): String {
 }
 
 private class LogsScreenUiState {
-    var searchQuery by mutableStateOf("")
-    var selectedFilter by mutableStateOf(LogFilter.ALL)
     var showFilterSheet by mutableStateOf(false)
     var showActionSheet by mutableStateOf(false)
     var showClearConfirm by mutableStateOf(false)
@@ -231,8 +246,11 @@ fun LogsScreen(
     val lang = LocalAppLanguage.current
     val copyToClipboard = rememberClipboardCopy()
     val haptic = rememberIosHaptic()
+    val isExpanded = LocalWindowWidthClass.current == WindowWidthClass.EXPANDED
     val liveLogs by LogRepository.logsFlow.collectAsStateWithLifecycle()
     val ui = remember { LogsScreenUiState() }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedFilter by rememberSaveable { mutableStateOf(LogFilter.ALL) }
     val (timeFormat, fullTimeFormat) = rememberLogTimeFormats()
 
     val exportLauncher = rememberLogExportLauncher(
@@ -242,12 +260,19 @@ fun LogsScreen(
         getPendingLogs = { ui.pendingExportLogs },
         clearPendingLogs = { ui.pendingExportLogs = null }
     )
-    val filteredLogs = remember(liveLogs, ui.searchQuery, ui.selectedFilter) {
-        filterLogs(liveLogs, ui.searchQuery, ui.selectedFilter)
+    val filteredLogs = remember(liveLogs, searchQuery, selectedFilter) {
+        filterLogs(liveLogs, searchQuery, selectedFilter)
     }
     val displayLogs = remember(filteredLogs) { filteredLogs.asReversed() }
 
-    Column(modifier = Modifier.fillMaxSize().background(LoonBg).statusBarsPadding()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(LoonBg)
+            .statusBarsPadding()
+            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal))
+            .imePadding()
+    ) {
         CupertinoNavBar(
             title = AppStrings.get("shortcut_logs", lang),
             showBackButton = true,
@@ -255,31 +280,37 @@ fun LogsScreen(
             actions = {
                 LogsNavActions(
                     lang = lang,
-                    selectedFilter = ui.selectedFilter,
+                    selectedFilter = selectedFilter,
                     hasLogs = liveLogs.isNotEmpty(),
                     onOpenFilter = { haptic.selection(); ui.showFilterSheet = true },
                     onOpenMore = { haptic.selection(); ui.showActionSheet = true }
                 )
             }
         )
-        LoonResponsiveContent {
-            LogsListContent(
-                displayLogs = displayLogs,
-                searchQuery = ui.searchQuery,
-                selectedFilter = ui.selectedFilter,
-                timeFormat = timeFormat,
-                lang = lang,
-                onSearchChange = { next -> ui.searchQuery = next },
-                onSelectLog = { entry -> haptic.lightTick(); ui.activeDetailLog = entry }
-            )
-        }
+        LogsScreenBody(
+            isExpanded = isExpanded,
+            displayLogs = displayLogs,
+            searchQuery = searchQuery,
+            selectedFilter = selectedFilter,
+            activeDetailLog = ui.activeDetailLog,
+            timeFormat = timeFormat,
+            fullTimeFormat = fullTimeFormat,
+            lang = lang,
+            onSearchChange = { next -> searchQuery = next },
+            onSelectLog = { entry -> haptic.lightTick(); ui.activeDetailLog = entry },
+            onCopyMessage = { msg ->
+                haptic.lightTick()
+                copyToClipboard(msg)
+                CupertinoToast.show(AppStrings.get("logs_content_copied", lang))
+            }
+        )
     }
 
     LogsDetailAndOverlays(
         lang = lang,
         haptic = haptic,
         detailState = LogDetailOverlayState(
-            activeDetailLog = ui.activeDetailLog,
+            activeDetailLog = if (isExpanded) null else ui.activeDetailLog,
             fullTimeFormat = fullTimeFormat,
             onCopySingle = { text -> copyToClipboard(text) },
             onDismissDetail = { ui.activeDetailLog = null }
@@ -287,7 +318,7 @@ fun LogsScreen(
         overlayState = LogsOverlaysState(
             logsCount = liveLogs.size,
             filteredLogs = filteredLogs,
-            selectedFilter = ui.selectedFilter,
+            selectedFilter = selectedFilter,
             showActionSheet = ui.showActionSheet,
             showFilterSheet = ui.showFilterSheet,
             showClearConfirm = ui.showClearConfirm
@@ -295,7 +326,7 @@ fun LogsScreen(
         overlayCallbacks = LogsOverlaysCallbacks(
             onDismissActionSheet = { ui.showActionSheet = false },
             onDismissFilterSheet = { ui.showFilterSheet = false },
-            onSelectFilter = { next -> ui.selectedFilter = next; ui.showFilterSheet = false },
+            onSelectFilter = { next -> selectedFilter = next; ui.showFilterSheet = false },
             onCopyFiltered = { copyLogsToClipboard(filteredLogs, timeFormat, fullTimeFormat, lang, copyToClipboard) },
             onRequestExport = { ui.pendingExportLogs = filteredLogs; exportLauncher.launch(buildLogsExportFilename()) },
             onRequestClearConfirm = { ui.showClearConfirm = true },
@@ -307,6 +338,128 @@ fun LogsScreen(
             onDismissClearConfirm = { ui.showClearConfirm = false }
         )
     )
+}
+
+@Suppress("LongParameterList")
+@Composable
+private fun LogsScreenBody(
+    isExpanded: Boolean,
+    displayLogs: List<LogEntry>,
+    searchQuery: String,
+    selectedFilter: LogFilter,
+    activeDetailLog: LogEntry?,
+    timeFormat: DateTimeFormatter,
+    fullTimeFormat: DateTimeFormatter,
+    lang: String,
+    onSearchChange: (String) -> Unit,
+    onSelectLog: (LogEntry) -> Unit,
+    onCopyMessage: (String) -> Unit
+) {
+    if (isExpanded) {
+        LogsExpandedTwoPane(
+            displayLogs = displayLogs,
+            searchQuery = searchQuery,
+            selectedFilter = selectedFilter,
+            activeDetailLog = activeDetailLog,
+            timeFormat = timeFormat,
+            fullTimeFormat = fullTimeFormat,
+            lang = lang,
+            onSearchChange = onSearchChange,
+            onSelectLog = onSelectLog,
+            onCopyMessage = onCopyMessage
+        )
+    } else {
+        LoonResponsiveContent {
+            LogsListContent(
+                displayLogs = displayLogs,
+                searchQuery = searchQuery,
+                selectedFilter = selectedFilter,
+                timeFormat = timeFormat,
+                lang = lang,
+                onSearchChange = onSearchChange,
+                onSelectLog = onSelectLog
+            )
+        }
+    }
+}
+
+@Suppress("LongParameterList")
+@Composable
+private fun LogsExpandedTwoPane(
+    displayLogs: List<LogEntry>,
+    searchQuery: String,
+    selectedFilter: LogFilter,
+    activeDetailLog: LogEntry?,
+    timeFormat: DateTimeFormatter,
+    fullTimeFormat: DateTimeFormatter,
+    lang: String,
+    onSearchChange: (String) -> Unit,
+    onSelectLog: (LogEntry) -> Unit,
+    onCopyMessage: (String) -> Unit
+) {
+    Row(modifier = Modifier.fillMaxSize()) {
+        Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            LogsListContent(
+                displayLogs = displayLogs,
+                searchQuery = searchQuery,
+                selectedFilter = selectedFilter,
+                timeFormat = timeFormat,
+                lang = lang,
+                onSearchChange = onSearchChange,
+                onSelectLog = onSelectLog
+            )
+        }
+        Box(modifier = Modifier.fillMaxHeight().width(0.5.dp).background(LoonSeparator))
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .padding(16.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            if (activeDetailLog != null) {
+                val fullTimeStr = remember(activeDetailLog.timestamp, fullTimeFormat) {
+                    fullTimeFormat.format(Instant.ofEpochMilli(activeDetailLog.timestamp))
+                }
+                val (lvlColor, lvlText) = logLevelStyle(activeDetailLog.level, fullWarningName = true)
+                Surface(
+                    shape = RoundedCornerShape(LoonRadii.card),
+                    color = LoonCard,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(vertical = 14.dp)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = AppStrings.get("logs_detail_title", lang),
+                                style = LoonTextStyles.navTitle(),
+                                color = LoonTextPrimary
+                            )
+                            Text(
+                                text = lvlText,
+                                color = lvlColor,
+                                style = LoonTextStyles.callout(),
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        LogDetailSheetBody(
+                            entry = activeDetailLog,
+                            fullTimeStr = fullTimeStr,
+                            lang = lang,
+                            onCopy = { onCopyMessage(activeDetailLog.message) }
+                        )
+                    }
+                }
+            } else {
+                LogsEmptyState(message = AppStrings.get("logs_detail_title", lang))
+            }
+        }
+    }
 }
 
 @Composable
@@ -373,8 +526,7 @@ private fun LogsNavActions(
             modifier = Modifier
                 .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                 .clip(RoundedCornerShape(LoonRadii.control))
-                .iosFocusRing(RoundedCornerShape(LoonRadii.control))
-                .iosPressable(onClick = onOpenFilter)
+                .iosPressable(focusShape = RoundedCornerShape(LoonRadii.control), onClick = onOpenFilter)
                 .padding(horizontal = 6.dp),
             contentAlignment = Alignment.Center
         ) {
@@ -404,8 +556,7 @@ private fun LogsNavActions(
                 modifier = Modifier
                     .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
                     .clip(RoundedCornerShape(LoonRadii.control))
-                    .iosFocusRing(RoundedCornerShape(LoonRadii.control))
-                    .iosPressable(onClick = onOpenMore)
+                    .iosPressable(focusShape = RoundedCornerShape(LoonRadii.control), onClick = onOpenMore)
                     .padding(horizontal = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
@@ -430,11 +581,12 @@ private fun LogsListContent(
     onSearchChange: (String) -> Unit,
     onSelectLog: (LogEntry) -> Unit
 ) {
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .bounceOverscroll(),
-        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp)
+        contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp + navBarBottom)
     ) {
         item {
             Box(
@@ -554,6 +706,7 @@ private fun LogDetailSheetBody(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp)
             .padding(bottom = 8.dp)
     ) {
@@ -611,8 +764,7 @@ private fun LogDetailMessageCard(message: String, lang: String, onCopy: () -> Un
             .heightIn(min = LoonSizes.touchTargetMin)
             .clip(RoundedCornerShape(12.dp))
             .background(LoonBg)
-            .iosFocusRing(RoundedCornerShape(12.dp))
-            .iosPressable(onClick = onCopy)
+            .iosPressable(focusShape = RoundedCornerShape(12.dp), onClick = onCopy)
             .padding(horizontal = 14.dp, vertical = 12.dp)
     ) {
         Row(
@@ -764,7 +916,7 @@ private fun LogEntryCell(
         ) {
             Text(
                 text = formattedTime,
-                color = LoonTextMuted,
+                color = LoonTextSecondary,
                 style = LoonTextStyles.caption()
             )
             Text(
