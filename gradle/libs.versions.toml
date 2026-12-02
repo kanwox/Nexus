@@ -15,7 +15,7 @@ kotlinx-coroutines = "1.11.0"
 kotlinx-serialization-json = "1.13.0"
 okhttp = "5.5.1"
 snakeyaml = "2.7"
-quickjs = "1.0.18"
+quickjs = "1.1.0"
 zxing = "3.5.4"
 
 junit = "4.13.2"
