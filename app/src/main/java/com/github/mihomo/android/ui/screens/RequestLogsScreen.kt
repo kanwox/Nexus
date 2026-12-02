@@ -31,10 +31,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.FilterList
-import androidx.compose.material.icons.filled.SwapVert
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -50,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -73,6 +70,7 @@ import com.github.mihomo.android.ui.components.CupertinoSearchBar
 import com.github.mihomo.android.ui.components.CupertinoSegmentedControl
 import com.github.mihomo.android.ui.components.CupertinoToast
 import com.github.mihomo.android.ui.components.IosHapticHelper
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.components.cupertinoGroupedItems
 import com.github.mihomo.android.ui.components.iosPressable
@@ -573,7 +571,7 @@ private fun RequestLogsNavBar(
                         horizontalArrangement = Arrangement.spacedBy(LoonSpacing.xs)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.FilterList,
+                            painter = painterResource(NexusIcons.FilterList),
                             contentDescription = AppStrings.get("requests_filter_desc", lang),
                             tint = if (filterActive) IosBlue else LoonTextSecondary,
                             modifier = Modifier.size(LoonSizes.icon)
@@ -721,7 +719,7 @@ private fun RequestLogsEmptyState(
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
-                imageVector = Icons.Default.SwapVert,
+                painter = painterResource(NexusIcons.SwapVert),
                 contentDescription = null,
                 tint = LoonTextMuted.copy(alpha = 0.5f),
                 modifier = Modifier.size(44.dp)
@@ -1323,7 +1321,7 @@ private fun AppFilterOptionRow(
         }
         if (isSelected) {
             Icon(
-                imageVector = Icons.Default.Check,
+                painter = painterResource(NexusIcons.Check),
                 contentDescription = null,
                 tint = IosBlue,
                 modifier = Modifier.size(18.dp)

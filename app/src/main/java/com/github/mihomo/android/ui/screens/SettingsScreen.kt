@@ -28,17 +28,6 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material.icons.filled.FolderZip
-import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.Public
-import androidx.compose.material.icons.filled.Security
-import androidx.compose.material.icons.filled.Terminal
-import androidx.compose.material.icons.filled.VpnKey
-import androidx.compose.material.icons.filled.WifiTethering
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -67,6 +56,7 @@ import com.github.mihomo.android.i18n.LocalAppLanguage
 import com.github.mihomo.android.ui.components.CupertinoCell
 import com.github.mihomo.android.ui.components.CupertinoGroupedSection
 import com.github.mihomo.android.ui.components.CupertinoIndentedDivider
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.theme.IosBlue
 import com.github.mihomo.android.ui.theme.IosCyan
@@ -231,7 +221,7 @@ private fun SettingsCoreSection(
     CupertinoGroupedSection(header = AppStrings.get("settings_section_core_services", lang)) {
         CupertinoCell(
             title = AppStrings.get("settings_core_providers", lang),
-            icon = Icons.Default.Dns,
+            iconRes = NexusIcons.Dns,
             iconBg = IosGray,
             showChevron = true,
             onClick = navigation.onNavigateToCore
@@ -239,7 +229,7 @@ private fun SettingsCoreSection(
         CupertinoIndentedDivider()
         CupertinoCell(
             title = AppStrings.get("settings_app_routing", lang),
-            icon = Icons.Default.Apps,
+            iconRes = NexusIcons.Apps,
             iconBg = IosOrange,
             showChevron = true,
             onClick = navigation.onNavigateToAppRouting
@@ -248,7 +238,7 @@ private fun SettingsCoreSection(
         CupertinoCell(
             title = AppStrings.get("settings_dns_section", lang),
             value = if (fakeIpEnabled) "Fake-IP" else "Redir-Host",
-            icon = Icons.Default.Public,
+            iconRes = NexusIcons.Public,
             iconBg = IosTeal,
             showChevron = true,
             onClick = navigation.onNavigateToDnsSettings
@@ -256,7 +246,7 @@ private fun SettingsCoreSection(
         CupertinoIndentedDivider()
         CupertinoCell(
             title = AppStrings.get("settings_profiles_subs_plain", lang),
-            icon = Icons.Default.FolderZip,
+            iconRes = NexusIcons.FolderZip,
             iconBg = IosPurple,
             showChevron = true,
             onClick = navigation.onNavigateToProfiles
@@ -265,7 +255,7 @@ private fun SettingsCoreSection(
         CupertinoCell(
             title = AppStrings.get("settings_scripts_center", lang),
             value = AppStrings.get("script_count", lang).replace("{n}", scriptCount.toString()),
-            icon = Icons.Default.Code,
+            iconRes = NexusIcons.Code,
             iconBg = IosIndigo,
             showChevron = true,
             onClick = navigation.onNavigateToScripts
@@ -273,7 +263,7 @@ private fun SettingsCoreSection(
         CupertinoIndentedDivider()
         CupertinoCell(
             title = AppStrings.get("shortcut_logs", lang),
-            icon = Icons.Default.Terminal,
+            iconRes = NexusIcons.Terminal,
             iconBg = IosGray,
             showChevron = true,
             onClick = navigation.onNavigateToLogs
@@ -292,7 +282,7 @@ private fun SettingsNetworkSection(
         CupertinoCell(
             title = AppStrings.get("settings_vpn_tunnel", lang),
             value = if (tunStack.equals("gvisor", ignoreCase = true)) "gVisor" else "Mips",
-            icon = Icons.Default.VpnKey,
+            iconRes = NexusIcons.VpnKey,
             iconBg = IosBlue,
             showChevron = true,
             onClick = onNavigateToVpnTunnel
@@ -300,7 +290,7 @@ private fun SettingsNetworkSection(
         CupertinoIndentedDivider()
         CupertinoCell(
             title = AppStrings.get("settings_lan_share_plain", lang),
-            icon = Icons.Default.WifiTethering,
+            iconRes = NexusIcons.WifiTethering,
             iconBg = IosCyan,
             showChevron = true,
             onClick = onNavigateToNetworkShare
@@ -325,7 +315,7 @@ private fun SettingsGeneralSection(
                 ThemeMode.LIGHT -> AppStrings.get("theme_light_short", lang)
                 ThemeMode.DARK -> AppStrings.get("theme_dark_short", lang)
             },
-            icon = Icons.Default.Palette,
+            iconRes = NexusIcons.Palette,
             iconBg = IosPink,
             showChevron = true,
             onClick = onNavigateToAppearance
@@ -339,7 +329,7 @@ private fun SettingsGeneralSection(
             } else {
                 "v$installedVersion"
             },
-            icon = Icons.Default.Security,
+            iconRes = NexusIcons.Security,
             iconBg = IosGreen,
             showChevron = true,
             trailing = if (discoveredUpdate != null) {

@@ -206,15 +206,9 @@ dependencies {
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.androidx.profileinstaller)
 
-    // QR subscription import: zxing decodes, CameraX feeds the analyzer
+    // QR subscription import: zxing decodes, CameraX (camera-compose) feeds the analyzer
     implementation(libs.zxing.core)
     implementation(libs.bundles.camerax)
-    implementation(libs.androidx.camera.view) {
-        // QrScanScreen uses PreviewView until migrated to camera-compose; exclude unused transitives.
-        exclude(group = "androidx.camera", module = "camera-video")
-        exclude(group = "androidx.appcompat", module = "appcompat")
-        exclude(group = "androidx.fragment", module = "fragment")
-    }
 
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)

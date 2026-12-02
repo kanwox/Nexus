@@ -30,11 +30,6 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Rule
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.FilterList
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -49,6 +44,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -65,6 +61,7 @@ import com.github.mihomo.android.ui.components.CupertinoNavBar
 import com.github.mihomo.android.ui.components.CupertinoSearchBar
 import com.github.mihomo.android.ui.components.CupertinoTextField
 import com.github.mihomo.android.ui.components.CupertinoToast
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.components.cupertinoGroupedItems
 import com.github.mihomo.android.ui.components.iosPressable
@@ -393,7 +390,7 @@ private fun RulesNavBar(
                     horizontalArrangement = Arrangement.spacedBy(LoonSpacing.xs)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.FilterList,
+                        painter = painterResource(NexusIcons.FilterList),
                         contentDescription = AppStrings.get("rules_filter_desc", lang),
                         tint = if (selectedFilter != RuleFilter.ALL) IosBlue else LoonTextSecondary,
                         modifier = Modifier.size(LoonSizes.icon)
@@ -505,7 +502,7 @@ private fun RulesModeNoticeBanner(tunnelMode: TunnelMode, lang: String) {
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
-            imageVector = Icons.Default.Info,
+            painter = painterResource(NexusIcons.Info),
             contentDescription = null,
             tint = IosOrange,
             modifier = Modifier.size(18.dp)
@@ -529,7 +526,7 @@ private fun RulesEmptyPlaceholder(searchQuery: String, lang: String) {
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
-                imageVector = Icons.AutoMirrored.Filled.Rule,
+                painter = painterResource(NexusIcons.Rule),
                 contentDescription = null,
                 tint = LoonTextMuted.copy(alpha = 0.5f),
                 modifier = Modifier.size(44.dp)
@@ -650,7 +647,7 @@ private fun RuleSyntaxCopyCard(
         )
         Spacer(modifier = Modifier.width(LoonSpacing.sm))
         Icon(
-            imageVector = Icons.Default.ContentCopy,
+            painter = painterResource(NexusIcons.ContentCopy),
             contentDescription = AppStrings.get("rules_copy_desc", lang),
             tint = IosBlue,
             modifier = Modifier.size(LoonSizes.iconSmall)

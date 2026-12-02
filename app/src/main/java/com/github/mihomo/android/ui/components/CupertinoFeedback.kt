@@ -2,6 +2,7 @@ package com.github.mihomo.android.ui.components
 
 import android.content.ClipData
 import android.content.Context
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -31,7 +32,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.nativeClipboardManager
 import androidx.compose.ui.res.painterResource
@@ -65,7 +65,7 @@ import kotlin.time.Duration.Companion.milliseconds
 data class CupertinoToastData(
     val id: Long,
     val message: String,
-    val icon: ImageVector? = null,
+    @DrawableRes val iconRes: Int? = null,
     val isDestructive: Boolean = false,
     val durationMs: Long = 2000L
 )
@@ -79,14 +79,14 @@ object CupertinoToast {
 
     fun show(
         message: String,
-        icon: ImageVector? = null,
+        @DrawableRes iconRes: Int? = null,
         isDestructive: Boolean = false,
         durationMs: Long = 2000L
     ) {
         _currentToast.value = CupertinoToastData(
             id = nextId.incrementAndGet(),
             message = message,
-            icon = icon,
+            iconRes = iconRes,
             isDestructive = isDestructive,
             durationMs = durationMs
         )
@@ -107,10 +107,10 @@ object CupertinoToast {
 @Suppress("unused")
 fun Context.showCupertinoToast(
     message: String,
-    icon: ImageVector? = null,
+    @DrawableRes iconRes: Int? = null,
     isDestructive: Boolean = false
 ) {
-    CupertinoToast.show(message = message, icon = icon, isDestructive = isDestructive)
+    CupertinoToast.show(message = message, iconRes = iconRes, isDestructive = isDestructive)
 }
 
 /**
@@ -197,21 +197,14 @@ private fun CupertinoToastPill(data: CupertinoToastData) {
                 horizontalArrangement = Arrangement.Center
             ) {
                 val iconTint = if (data.isDestructive) LoonDangerText else LoonSuccessText
-                if (data.icon != null) {
-                    Icon(
-                        imageVector = data.icon,
-                        contentDescription = null,
-                        tint = iconTint,
-                        modifier = Modifier.size(LoonSizes.iconSmall)
-                    )
-                } else {
-                    Icon(
-                        painter = painterResource(if (data.isDestructive) NexusIcons.Clear else NexusIcons.Check),
-                        contentDescription = null,
-                        tint = iconTint,
-                        modifier = Modifier.size(LoonSizes.iconSmall)
-                    )
-                }
+                Icon(
+                    painter = painterResource(
+                        data.iconRes ?: if (data.isDestructive) NexusIcons.Clear else NexusIcons.Check
+                    ),
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(LoonSizes.iconSmall)
+                )
                 Spacer(modifier = Modifier.width(LoonSpacing.sm))
                 Text(
                     text = data.message,

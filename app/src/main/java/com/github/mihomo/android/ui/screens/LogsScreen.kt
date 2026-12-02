@@ -32,11 +32,6 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Article
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.FilterList
-import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -54,6 +49,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -71,6 +67,7 @@ import com.github.mihomo.android.ui.components.CupertinoNavBar
 import com.github.mihomo.android.ui.components.CupertinoSearchBar
 import com.github.mihomo.android.ui.components.CupertinoToast
 import com.github.mihomo.android.ui.components.IosHapticHelper
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.components.cupertinoGroupedItems
 import com.github.mihomo.android.ui.components.iosPressable
@@ -535,7 +532,7 @@ private fun LogsNavActions(
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Default.FilterList,
+                    painter = painterResource(NexusIcons.FilterList),
                     contentDescription = AppStrings.get("logs_filter_desc", lang),
                     tint = if (selectedFilter != LogFilter.ALL) LoonInfoText else LoonTextSecondary,
                     modifier = Modifier.size(LoonSizes.icon)
@@ -561,7 +558,7 @@ private fun LogsNavActions(
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = Icons.Default.MoreHoriz,
+                    painter = painterResource(NexusIcons.MoreHoriz),
                     contentDescription = AppStrings.get("action_more", lang),
                     tint = LoonInfoText,
                     modifier = Modifier.size(22.dp)
@@ -651,7 +648,7 @@ private fun LogsEmptyState(message: String) {
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
-                imageVector = Icons.AutoMirrored.Filled.Article,
+                painter = painterResource(NexusIcons.Article),
                 contentDescription = null,
                 tint = LoonTextMuted.copy(alpha = 0.5f),
                 modifier = Modifier.size(44.dp)
@@ -778,7 +775,7 @@ private fun LogDetailMessageCard(message: String, lang: String, onCopy: () -> Un
                 color = LoonInfoText
             )
             Icon(
-                imageVector = Icons.Default.ContentCopy,
+                painter = painterResource(NexusIcons.ContentCopy),
                 contentDescription = null,
                 tint = LoonInfoText,
                 modifier = Modifier.size(LoonSizes.iconSmall)

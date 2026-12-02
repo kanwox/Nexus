@@ -40,14 +40,14 @@ Set-Location "E:\Projects\Nexus"
 4. 仓库通过 `.gitattributes` 统一行尾：源码、配置与文档强制 LF，仅 `*.bat` 使用 CRLF。
 5. **发布签名内置说明（有意设计）**：`app/nexus-release.jks` 与 `app/build.gradle.kts` 中的默认回退签名凭据为项目有意保留，用于保证本地离线构建与 CI 发布无需额外配置即可产出签名一致的 Release APK（如需替换，可通过 `local.properties` 或 `RELEASE_*` 环境变量覆盖）。后续代码审查无需重复将其报告为密钥泄露缺陷。
 
-## 最新全量门禁实测记录（v1.0.8，Wave 1 工具链升级后）
+## 最新全量门禁实测记录（v1.0.8，Wave 1–3 全量收口后）
 
-- 严格无 `--write-verification-metadata` 门禁及 `--offline` 复验均 `BUILD SUCCESSFUL`（配置缓存已生效：`Configuration cache entry stored.`）：
-  - `:app:checkUiTokens`：可缓存任务（`@CacheableTask`），扫描 74 个 Kotlin 文件，0 违规
-  - `:app:detekt`：0 issues（Type Resolution 已启用；`config/detekt/detekt-baseline.xml` 锁定 61 条存量问题：32 `UseOrEmpty` / 24 `TooGenericExceptionCaught` / 5 `UnnecessarySafeCall`；已输出 `app/build/reports/detekt/detekt.sarif`）
-  - `:app:testDebugUnitTest`：45 suites / 361 tests 全部通过（0 failed / 0 errors / 0 skipped）
-  - `:app:lintDebug`：0 errors / 11 warnings（已清除 `ObsoleteSdkInt` 及 9 条过时依赖警告；已输出 `app/build/reports/lint-results-debug.sarif`）
+- 严格离线门禁（`--offline --no-daemon --console=plain`，无 `--write-verification-metadata`）`BUILD SUCCESSFUL`（配置缓存已生效：`Configuration cache entry stored.`）：
+  - `:app:checkUiTokens`：可缓存任务（`@CacheableTask`），扫描 75 个 Kotlin 文件，0 违规
+  - `:app:detekt`：0 issues（Type Resolution 已启用；`ForbiddenImport` 已新增防回退守门规则禁止 `androidx.compose.ui.composed` 与 `androidx.compose.material.icons.*`；`config/detekt/detekt-baseline.xml` 已清理 4 条过时条目，剩余 57 条存量问题：28 `UseOrEmpty` / 24 `TooGenericExceptionCaught` / 5 `UnnecessarySafeCall`；已输出 `app/build/reports/detekt/detekt.sarif`）
+  - `:app:testDebugUnitTest`：50 suites / 420 tests 全部通过（0 failed / 0 errors / 0 skipped）
+  - `:app:lintDebug`：0 errors / 9 warnings（`IconLauncherShape` ×5、`IconXmlAndPng` ×2、`UnusedAttribute` ×1、`CustomSplashScreen` ×1；已彻底移除 `material-icons-extended` 与 `camera-view` 依赖；已输出 `app/build/reports/lint-results-debug.sarif`）
   - `:app:compileDebugAndroidTestKotlin`：通过
   - `:app:assembleDebug`：通过
-  - `:app:assembleRelease`：通过（R8 裁剪启用、`-dontobfuscate`、收窄至 5 条 SnakeYAML `java.beans.*` `-dontwarn`；`app/build/outputs/apk/release/app-release.apk` 为 `versionCode = 28` / `versionName = "1.0.8"`，大小 `28.01 MiB` / `29,374,924` bytes，`apksigner verify` v2 签名校验通过）
+  - `:app:assembleRelease`：通过（R8 裁剪启用、`-dontobfuscate`、收窄至 5 条 SnakeYAML `java.beans.*` `-dontwarn`；`app/build/outputs/apk/release/app-release.apk` 为 `versionCode = 28` / `versionName = "1.0.8"`，大小 `28.15 MiB` / `29,512,766` bytes，`apksigner verify` v2 签名校验通过）
   - `gradle/verification-metadata.xml`：474 个 `<component>` 校验条目，LF 换行（含 `aapt2-9.5.3-16666295` 的 `linux.jar`、`osx.jar`、`windows.jar` 三平台官方 SHA-256）

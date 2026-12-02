@@ -35,10 +35,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.core.content.ContextCompat
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -51,6 +47,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -69,6 +66,7 @@ import com.github.mihomo.android.ui.components.CupertinoSwitchCell
 import com.github.mihomo.android.ui.components.CupertinoTextField
 import com.github.mihomo.android.ui.components.CupertinoToast
 import com.github.mihomo.android.ui.components.IosHapticHelper
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.components.iosFocusRing
 import com.github.mihomo.android.ui.components.rememberClipboardCopy
@@ -387,7 +385,7 @@ private fun ShareStatusBanner(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
-            imageVector = if (isRunning) Icons.Default.Wifi else Icons.Default.Warning,
+            painter = painterResource(if (isRunning) NexusIcons.Wifi else NexusIcons.Warning),
             contentDescription = null,
             tint = textTint,
             modifier = Modifier.size(LoonSizes.icon)
@@ -563,7 +561,7 @@ private fun ShareParamRow(
             if (onCopy != null) {
                 Spacer(modifier = Modifier.width(8.dp))
                 Icon(
-                    imageVector = Icons.Default.ContentCopy,
+                    painter = painterResource(NexusIcons.ContentCopy),
                     contentDescription = AppStrings.get("copy_desc", lang),
                     tint = LoonInfoText,
                     modifier = Modifier.size(LoonSizes.iconSmall)
@@ -609,7 +607,7 @@ private fun GuideRow(
             )
             if (onCopy != null) {
                 Icon(
-                    imageVector = Icons.Default.ContentCopy,
+                    painter = painterResource(NexusIcons.ContentCopy),
                     contentDescription = AppStrings.get("copy_desc", lang),
                     tint = LoonInfoText,
                     modifier = Modifier.size(LoonSizes.iconSmall)

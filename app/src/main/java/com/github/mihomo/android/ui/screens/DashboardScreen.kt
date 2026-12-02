@@ -42,12 +42,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AddCircle
-import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -73,6 +67,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -88,6 +83,7 @@ import com.github.kr328.clash.core.model.Proxy
 import com.github.mihomo.android.core.model.TunnelMode
 import com.github.mihomo.android.data.SpeedTestState
 import com.github.mihomo.android.i18n.AppStrings
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.i18n.LocalAppLanguage
 import com.github.mihomo.android.service.VpnState
 import com.github.mihomo.android.ui.components.AppRoutingIllustration
@@ -496,7 +492,7 @@ private fun DashboardHeader(
                 style = LoonTextStyles.value().copy(fontWeight = FontWeight.SemiBold)
             )
             Icon(
-                imageVector = Icons.Default.ArrowDropDown,
+                painter = painterResource(NexusIcons.ArrowDropDown),
                 contentDescription = AppStrings.get("select_mode", lang),
                 tint = LoonWarningText,
                 modifier = Modifier.size(18.dp)
@@ -830,7 +826,7 @@ private fun AddShortcutFooterButton(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
-                imageVector = Icons.Default.AddCircle,
+                painter = painterResource(NexusIcons.AddCircle),
                 contentDescription = null,
                 tint = LoonTextPrimary,
                 modifier = Modifier.size(20.dp)
@@ -862,7 +858,12 @@ private fun DashboardErrorBanner(errorText: String) {
             modifier = Modifier.padding(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Default.Info, contentDescription = null, tint = RedDanger, modifier = Modifier.size(20.dp))
+            Icon(
+                painter = painterResource(NexusIcons.Info),
+                contentDescription = null,
+                tint = RedDanger,
+                modifier = Modifier.size(20.dp)
+            )
             Spacer(modifier = Modifier.width(8.dp))
             Text(text = errorText, color = LoonDangerText, style = LoonTextStyles.callout())
         }
@@ -1104,7 +1105,7 @@ private fun QuickNodeSheetRow(
             if (isSelected) {
                 Spacer(modifier = Modifier.width(8.dp))
                 Icon(
-                    imageVector = Icons.Default.Check,
+                    painter = painterResource(NexusIcons.Check),
                     contentDescription = null,
                     tint = IosBlue,
                     modifier = Modifier.size(18.dp)
@@ -1155,7 +1156,7 @@ private fun HiddenShortcutCard(
                 text = AppStrings.get("shortcuts_add", lang),
                 onClick = onRestore,
                 style = CupertinoButtonStyle.Tinted,
-                icon = Icons.Default.Add
+                iconRes = NexusIcons.Add
             )
         }
     }

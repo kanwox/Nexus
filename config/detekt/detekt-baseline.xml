@@ -56,10 +56,6 @@
     <ID>UseOrEmpty:ScriptsScreen.kt$res.exceptionOrNull()?.message ?: ""</ID>
     <ID>UseOrEmpty:ScriptsScreen.kt$saveContext.existingScript?.pattern ?: ""</ID>
     <ID>UseOrEmpty:ScriptsScreen.kt$saveContext.existingScript?.url ?: ""</ID>
-    <ID>UseOrEmpty:SettingsManager.kt$SettingsManager$lanPasswordCipher.decrypt(encoded) ?: ""</ID>
-    <ID>UseOrEmpty:SettingsManager.kt$SettingsManager$prefs.getString("custom_rewrites", "") ?: ""</ID>
-    <ID>UseOrEmpty:SettingsManager.kt$SettingsManager$prefs.getString("custom_scripts", "") ?: ""</ID>
-    <ID>UseOrEmpty:ThrottledPublisher.kt$ThrottledPublisher.Companion$System.getProperty("java.class.path") ?: ""</ID>
     <ID>UseOrEmpty:UpdateChecker.kt$UpdateChecker$obj["body"]?.jsonPrimitive?.content ?: ""</ID>
     <ID>UseOrEmpty:UpdateChecker.kt$UpdateChecker$obj["html_url"]?.jsonPrimitive?.content ?: ""</ID>
     <ID>UseOrEmpty:UpdateChecker.kt$UpdateChecker$obj["tag_name"]?.jsonPrimitive?.content ?: ""</ID>

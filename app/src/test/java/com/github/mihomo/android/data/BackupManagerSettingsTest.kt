@@ -40,13 +40,14 @@ class BackupManagerSettingsTest {
         val restoredByRestore = setOf(
             "tunnelMode", "tunStack", "perAppProxyMode", "selectedPackages", "bootOnStartup",
             "allowLan", "fakeIpEnabled", "ipv6Enabled", "allowLanPassword", "dnsIpv6Enabled",
-            "dnsNameservers", "dnsFallbackServers", "mixedPort", "tunMtu", "killSwitchEnabled",
+            "dnsNameservers", "dnsFallbackServers", "mixedPort", "tunMtu",
             "allowBypassEnabled", "allowPrivateSubscriptionHosts", "blockThirdPartyDns",
             "proxiesViewMode", "visibleShortcuts", "shortcutOrder", "scriptingEnabled",
             "showGroupIcons", "nodeColumns", "nodeSortMode", "logLevel", "themeMode",
             "appLanguage", "appFont"
         )
         assertEquals(restoredByRestore, BackupManager.SETTINGS_SNAPSHOT_KEYS.toSet())
+        assertFalse("killSwitchEnabled" in BackupManager.SETTINGS_SNAPSHOT_KEYS)
     }
 
     @Test

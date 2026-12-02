@@ -53,10 +53,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
-import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -84,6 +80,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -103,6 +100,7 @@ import com.github.mihomo.android.data.MihomoApi
 import com.github.mihomo.android.data.SpeedTestState
 import com.github.mihomo.android.i18n.AppStrings
 import com.github.mihomo.android.i18n.LocalAppLanguage
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.components.CupertinoActivityIndicator
 import com.github.mihomo.android.ui.components.CupertinoGroupedSection
 import com.github.mihomo.android.ui.components.CupertinoIndentedDivider
@@ -219,7 +217,7 @@ fun AnimatedSpeedTestIcon(
         } else {
             // The clickable parent owns the semantics; this icon is decorative.
             Icon(
-                imageVector = Icons.Default.Bolt,
+                painter = painterResource(NexusIcons.Bolt),
                 contentDescription = null,
                 tint = tint,
                 modifier = modifier
@@ -449,7 +447,7 @@ private fun ProxiesScreenHeader(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = Icons.Default.MoreHoriz,
+                painter = painterResource(NexusIcons.MoreHoriz),
                 contentDescription = AppStrings.get("proxies_settings_desc", lang),
                 tint = if (isSorted) IosBlue else LoonTextPrimary,
                 modifier = Modifier.size(20.dp)
@@ -1444,7 +1442,7 @@ private fun GroupHeaderRightSlot(
         }
 
         Icon(
-            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            painter = painterResource(NexusIcons.ChevronRight),
             contentDescription = if (isExpanded) {
                 AppStrings.get("collapse_desc", lang)
             } else {

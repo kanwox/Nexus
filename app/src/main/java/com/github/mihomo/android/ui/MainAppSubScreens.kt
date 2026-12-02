@@ -613,7 +613,6 @@ private fun VpnTunnelDestination(
             tunMtu = state.tunMtu,
             mixedPort = state.mixedPort,
             ipv6Enabled = state.ipv6Enabled,
-            killSwitchEnabled = state.killSwitchEnabled,
             allowBypassEnabled = state.allowBypassEnabled,
             allowPrivateSubs = state.allowPrivateSubs,
             bootOnStartup = state.bootOnStartup
@@ -675,12 +674,6 @@ private fun VpnTunnelDestination(
                         }
                     )
                 }
-            },
-            onKillSwitchChanged = { enabled ->
-                state.killSwitchEnabled = enabled
-                @Suppress("DEPRECATION")
-                state.settingsManager.killSwitchEnabled = enabled
-                restartVpnIfRunning()
             },
             onAllowBypassChanged = { enabled ->
                 state.allowBypassEnabled = enabled

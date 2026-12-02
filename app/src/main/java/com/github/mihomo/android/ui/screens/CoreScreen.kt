@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
@@ -26,9 +27,6 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material.icons.filled.Public
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -45,7 +43,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -74,6 +71,7 @@ import com.github.mihomo.android.ui.components.CupertinoGroupedSection
 import com.github.mihomo.android.ui.components.CupertinoIndentedDivider
 import com.github.mihomo.android.ui.components.CupertinoNavBar
 import com.github.mihomo.android.ui.components.CupertinoToast
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.components.iosFocusRing
 import com.github.mihomo.android.ui.theme.IosBlue
@@ -101,8 +99,8 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-private val ProxyProviderIcon: ImageVector = Icons.Default.Public
-private val RuleProviderIcon: ImageVector = Icons.Default.Dns
+@DrawableRes private val ProxyProviderIconRes: Int = NexusIcons.Public
+@DrawableRes private val RuleProviderIconRes: Int = NexusIcons.Dns
 
 @Composable
 private fun CorePollingEffect(
@@ -197,7 +195,7 @@ private data class CoreScreenCallbacks(
 
 private data class CoreProviderSectionConfig(
     val title: String,
-    val icon: ImageVector,
+    @DrawableRes val iconRes: Int,
     val iconBg: Color,
     val isRule: Boolean
 )
@@ -441,7 +439,7 @@ private fun CoreScreenList(
             CoreProvidersSection(
                 config = CoreProviderSectionConfig(
                     title = AppStrings.get("core_proxies_providers", data.lang),
-                    icon = ProxyProviderIcon,
+                    iconRes = ProxyProviderIconRes,
                     iconBg = IosBlue,
                     isRule = false
                 ),
@@ -455,7 +453,7 @@ private fun CoreScreenList(
             CoreProvidersSection(
                 config = CoreProviderSectionConfig(
                     title = AppStrings.get("core_rules_providers", data.lang),
-                    icon = RuleProviderIcon,
+                    iconRes = RuleProviderIconRes,
                     iconBg = IosGreen,
                     isRule = true
                 ),
@@ -593,7 +591,7 @@ private fun CoreProvidersSection(
             providers.forEachIndexed { index, provider ->
                 if (index > 0) CupertinoIndentedDivider()
                 ProviderRow(
-                    icon = config.icon,
+                    iconRes = config.iconRes,
                     iconBg = config.iconBg,
                     provider = provider,
                     updating = provider.name in updatingNames,
@@ -774,7 +772,7 @@ private fun TotalTrafficInfoRow(
 
 @Composable
 private fun ProviderRow(
-    icon: ImageVector,
+    @DrawableRes iconRes: Int,
     iconBg: Color,
     provider: MihomoApi.ApiProvider,
     updating: Boolean,
@@ -796,7 +794,7 @@ private fun ProviderRow(
                 else AppStrings.get("core_provider_never", lang)
             )
         },
-        icon = icon,
+        iconRes = iconRes,
         iconBg = iconBg,
         showChevron = false,
         trailing = {

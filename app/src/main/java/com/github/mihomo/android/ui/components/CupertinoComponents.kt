@@ -1,6 +1,7 @@
 package com.github.mihomo.android.ui.components
 
 import android.view.HapticFeedbackConstants
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.EnterTransition
@@ -88,7 +89,6 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
 import androidx.compose.ui.node.DelegatableNode
 import androidx.compose.ui.node.DrawModifierNode
@@ -613,7 +613,7 @@ fun CupertinoCell(
     modifier: Modifier = Modifier,
     title: String,
     subtitle: String? = null,
-    icon: ImageVector? = null,
+    @DrawableRes iconRes: Int? = null,
     iconBg: Color = IosBlue,
     customIcon: (@Composable () -> Unit)? = null,
     value: String? = null,
@@ -645,7 +645,7 @@ fun CupertinoCell(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.weight(1f)
         ) {
-            CupertinoCellLeading(icon = icon, iconBg = iconBg, customIcon = customIcon)
+            CupertinoCellLeading(iconRes = iconRes, iconBg = iconBg, customIcon = customIcon)
             CupertinoCellLabels(title = title, subtitle = subtitle, enabled = enabled)
         }
         CupertinoCellTrailing(value = value, showChevron = showChevron, trailing = trailing)
@@ -663,7 +663,7 @@ fun CupertinoSwitchCell(
     onCheckedChange: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
     subtitle: String? = null,
-    icon: ImageVector? = null,
+    @DrawableRes iconRes: Int? = null,
     iconBg: Color = IosBlue,
     enabled: Boolean = true
 ) {
@@ -691,7 +691,7 @@ fun CupertinoSwitchCell(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.weight(1f)
         ) {
-            CupertinoCellLeading(icon = icon, iconBg = iconBg, customIcon = null)
+            CupertinoCellLeading(iconRes = iconRes, iconBg = iconBg, customIcon = null)
             CupertinoCellLabels(title = title, subtitle = subtitle, enabled = enabled)
         }
         Spacer(modifier = Modifier.width(LoonSpacing.sm))
@@ -703,7 +703,7 @@ fun CupertinoSwitchCell(
 
 @Composable
 private fun CupertinoCellLeading(
-    icon: ImageVector?,
+    @DrawableRes iconRes: Int?,
     iconBg: Color,
     customIcon: (@Composable () -> Unit)?
 ) {
@@ -717,7 +717,7 @@ private fun CupertinoCellLeading(
             customIcon()
         }
         Spacer(modifier = Modifier.width(12.dp))
-    } else if (icon != null) {
+    } else if (iconRes != null) {
         Box(
             modifier = Modifier
                 .size(LoonSizes.iconBadge)
@@ -726,7 +726,7 @@ private fun CupertinoCellLeading(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = icon,
+                painter = painterResource(iconRes),
                 contentDescription = null,
                 tint = LoonOnAccent,
                 modifier = Modifier.size(17.dp)
@@ -1207,7 +1207,7 @@ fun CupertinoSearchBar(
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     placeholder: String = AppStrings.get("search_placeholder", LocalAppLanguage.current),
-    leadingIcon: ImageVector? = null
+    @DrawableRes leadingIconRes: Int? = null
 ) {
     val haptic = rememberIosHaptic()
     val visualHeight = (16f * LocalDensity.current.fontScale + 22f).dp.coerceAtLeast(38.dp)
@@ -1235,21 +1235,12 @@ fun CupertinoSearchBar(
                     ),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (leadingIcon != null) {
-                    Icon(
-                        imageVector = leadingIcon,
-                        contentDescription = null,
-                        tint = LoonTextSecondary,
-                        modifier = Modifier.size(17.dp)
-                    )
-                } else {
-                    Icon(
-                        painter = painterResource(NexusIcons.Search),
-                        contentDescription = null,
-                        tint = LoonTextSecondary,
-                        modifier = Modifier.size(17.dp)
-                    )
-                }
+                Icon(
+                    painter = painterResource(leadingIconRes ?: NexusIcons.Search),
+                    contentDescription = null,
+                    tint = LoonTextSecondary,
+                    modifier = Modifier.size(17.dp)
+                )
                 Spacer(modifier = Modifier.width(7.dp))
                 Box(
                     modifier = Modifier
@@ -1503,7 +1494,7 @@ fun CupertinoButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     style: CupertinoButtonStyle = CupertinoButtonStyle.Filled,
-    icon: ImageVector? = null,
+    @DrawableRes iconRes: Int? = null,
     enabled: Boolean = true
 ) {
     val haptic = rememberIosHaptic()
@@ -1535,9 +1526,9 @@ fun CupertinoButton(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center
         ) {
-            if (icon != null) {
+            if (iconRes != null) {
                 Icon(
-                    imageVector = icon,
+                    painter = painterResource(iconRes),
                     contentDescription = null,
                     tint = if (enabled) contentColor else contentColor.copy(alpha = 0.4f),
                     modifier = Modifier.size(LoonSizes.iconSmall)

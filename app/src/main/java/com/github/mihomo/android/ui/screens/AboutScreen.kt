@@ -29,8 +29,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -46,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
@@ -58,6 +57,7 @@ import com.github.mihomo.android.i18n.LocalAppLanguage
 import com.github.mihomo.android.service.MihomoVpnService
 import com.github.mihomo.android.service.VpnState
 import com.github.mihomo.android.ui.UpdateDownloadManager
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.UpdateDownloadUiState
 import com.github.mihomo.android.ui.canReuseReadyDownload
 import com.github.mihomo.android.ui.components.CupertinoActivityIndicator
@@ -482,7 +482,7 @@ private fun AboutUpdateCell(
                         )
                     }
                     Icon(
-                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        painter = painterResource(NexusIcons.ChevronRight),
                         contentDescription = null,
                         tint = LoonChevronTint,
                         modifier = Modifier.size(16.dp)

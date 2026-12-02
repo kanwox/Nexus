@@ -203,21 +203,6 @@ class SettingsManager internal constructor(
         set(value) = prefs.edit { putInt("tun_mtu", value.coerceIn(1280, 65535)) }
 
     /**
-     * Deprecated legacy preference retained only for UI/backup compatibility until Wave 2 cleanup.
-     *
-     * Android Kill Switch ("Block connections without VPN") is enforced exclusively by the OS
-     * Always-on VPN lockdown setting, NOT by `VpnService.Builder.setBlocking` (which only toggles
-     * TUN file descriptor blocking I/O mode). Reading or writing this flag has no runtime effect.
-     */
-    @Deprecated(
-        message = "Android Kill Switch is enforced by OS Always-on VPN lockdown settings; " +
-            "this preference has no runtime effect."
-    )
-    var killSwitchEnabled: Boolean
-        get() = prefs.getBoolean("kill_switch_enabled", true)
-        set(value) = prefs.edit { putBoolean("kill_switch_enabled", value) }
-
-    /**
      * Allows apps to bind to a non-VPN network (setAllowBypass) so LAN-only features
      * (casting, printers, hotspots) keep working while the tunnel is up.
      */

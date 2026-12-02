@@ -33,6 +33,7 @@ object NexusIcons {
     @DrawableRes val FolderZip: Int = R.drawable.ic_ms_folder_zip
     @DrawableRes val Info: Int = R.drawable.ic_ms_info
     @DrawableRes val Javascript: Int = R.drawable.ic_ms_javascript
+    @DrawableRes val Lock: Int = R.drawable.ic_ms_lock
     @DrawableRes val MoreHoriz: Int = R.drawable.ic_ms_more_horiz
     @DrawableRes val Palette: Int = R.drawable.ic_ms_palette
     @DrawableRes val Public: Int = R.drawable.ic_ms_public

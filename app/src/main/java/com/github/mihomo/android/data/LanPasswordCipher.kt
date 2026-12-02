@@ -4,7 +4,9 @@ import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import androidx.core.content.edit
+import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.ProviderException
 import java.security.SecureRandom
 import java.util.Base64
 import javax.crypto.Cipher
@@ -142,7 +144,13 @@ internal interface LanPasswordCipher {
                     secretKey = keystoreKey,
                     generateIvManually = generateKeystoreIvManually
                 ).encrypt(plaintext)
-            } catch (e: Exception) {
+            } catch (e: GeneralSecurityException) {
+                invalidateCachedKeystoreKey()
+                throw e
+            } catch (e: ProviderException) {
+                invalidateCachedKeystoreKey()
+                throw e
+            } catch (e: IllegalStateException) {
                 invalidateCachedKeystoreKey()
                 throw e
             }

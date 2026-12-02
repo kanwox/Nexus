@@ -20,10 +20,6 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.FolderZip
-import androidx.compose.material.icons.filled.Javascript
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -55,6 +51,7 @@ import com.github.mihomo.android.ui.components.CupertinoGroupedSection
 import com.github.mihomo.android.ui.components.CupertinoNavBar
 import com.github.mihomo.android.ui.components.CupertinoSwitchCell
 import com.github.mihomo.android.ui.components.CupertinoToast
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.components.iosPressable
 import com.github.mihomo.android.ui.theme.IosBlue
@@ -187,14 +184,14 @@ private fun ProfileOverrideList(
                     } else {
                         AppStrings.get("override_local", lang)
                     },
-                    icon = Icons.Default.FolderZip,
+                    iconRes = NexusIcons.FolderZip,
                     iconBg = IosPurple,
                     showChevron = false
                 )
                 CupertinoDivider()
                 CupertinoCell(
                     title = AppStrings.get("override_go_scripts", lang),
-                    icon = Icons.Default.Code,
+                    iconRes = NexusIcons.Code,
                     iconBg = IosIndigo,
                     showChevron = true,
                     onClick = onNavigateToScripts
@@ -223,7 +220,7 @@ private fun ProfileOverrideList(
                         CupertinoSwitchCell(
                             title = script.name,
                             checked = isChecked,
-                            icon = Icons.Default.Javascript,
+                            iconRes = NexusIcons.Javascript,
                             iconBg = if (isChecked) IosBlue else IosGray,
                             onCheckedChange = { checked ->
                                 if (checked && !selectedScriptIds.contains(script.id)) {

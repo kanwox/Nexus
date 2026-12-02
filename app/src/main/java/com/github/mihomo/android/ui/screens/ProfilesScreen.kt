@@ -39,13 +39,6 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.CloudQueue
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.MoreHoriz
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -69,6 +62,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
@@ -83,6 +77,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import com.github.mihomo.android.data.ConfigManager
 import com.github.mihomo.android.data.ProfileItem
 import com.github.mihomo.android.data.SubscriptionUpdateWorker
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.i18n.AppStrings
 import com.github.mihomo.android.i18n.LocalAppLanguage
 import com.github.mihomo.android.ui.components.CupertinoActionSheet
@@ -551,7 +546,7 @@ private fun ProfilesNavBar(
                             CupertinoActivityIndicator(modifier = Modifier.size(18.dp), color = IosBlue)
                         } else {
                             Icon(
-                                imageVector = Icons.Default.Refresh,
+                                painter = painterResource(NexusIcons.Refresh),
                                 contentDescription = AppStrings.get("profile_update", lang),
                                 tint = IosBlue,
                                 modifier = Modifier.size(22.dp)
@@ -570,7 +565,7 @@ private fun ProfilesNavBar(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Add,
+                        painter = painterResource(NexusIcons.Add),
                         contentDescription = AppStrings.get("action_add", lang),
                         tint = IosBlue,
                         modifier = Modifier.size(24.dp)
@@ -586,7 +581,7 @@ private fun ProfilesEmptyPlaceholder(lang: String) {
     Box(modifier = Modifier.fillMaxWidth().padding(top = 100.dp), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
-                imageVector = Icons.Default.Description,
+                painter = painterResource(NexusIcons.Description),
                 contentDescription = null,
                 tint = LoonTextMuted.copy(alpha = 0.4f),
                 modifier = Modifier.size(44.dp)
@@ -811,7 +806,7 @@ private fun ProfileTypeBadge(isSub: Boolean) {
         contentAlignment = Alignment.Center
     ) {
         Icon(
-            imageVector = if (isSub) Icons.Default.CloudQueue else Icons.Default.Description,
+            painter = painterResource(if (isSub) NexusIcons.CloudQueue else NexusIcons.Description),
             contentDescription = null,
             tint = if (isSub) IosBlue else IosOrange,
             modifier = Modifier.size(17.dp)
@@ -865,7 +860,12 @@ private fun ProfileCardRow(
         Text(text = timeText, color = LoonTextSecondary, style = LoonTextStyles.subtitle(), maxLines = 1)
         Spacer(modifier = Modifier.width(8.dp))
         if (isSelected) {
-            Icon(imageVector = Icons.Default.Check, contentDescription = null, tint = IosBlue, modifier = Modifier.size(19.dp))
+            Icon(
+                painter = painterResource(NexusIcons.Check),
+                contentDescription = null,
+                tint = IosBlue,
+                modifier = Modifier.size(19.dp)
+            )
             Spacer(modifier = Modifier.width(8.dp))
         }
         Box(
@@ -874,7 +874,7 @@ private fun ProfileCardRow(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = Icons.Default.MoreHoriz,
+                painter = painterResource(NexusIcons.MoreHoriz),
                 contentDescription = AppStrings.get("action_more", lang),
                 tint = LoonTextSecondary.copy(alpha = 0.8f),
                 modifier = Modifier.size(20.dp)

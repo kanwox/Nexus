@@ -52,18 +52,12 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Redo
-import androidx.compose.material.icons.automirrored.filled.Undo
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CloudDownload
-import androidx.compose.material.icons.filled.Code
-import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -85,8 +79,8 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.text.AnnotatedString
@@ -120,6 +114,7 @@ import com.github.mihomo.android.ui.components.CupertinoModalBottomSheet
 import com.github.mihomo.android.ui.components.CupertinoNavBar
 import com.github.mihomo.android.ui.components.CupertinoTextField
 import com.github.mihomo.android.ui.components.CupertinoToast
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.components.iosFocusRing
 import com.github.mihomo.android.ui.components.iosHighlightPressable
@@ -636,7 +631,7 @@ private fun ScriptsNavBarActions(
                 CupertinoActivityIndicator(size = 18.dp, color = IosBlue)
             } else {
                 Icon(
-                    imageVector = Icons.Default.Refresh,
+                    painter = painterResource(NexusIcons.Refresh),
                     contentDescription = AppStrings.get("scripts_update_all_desc", lang),
                     tint = IosBlue,
                     modifier = Modifier.size(LoonSizes.icon)
@@ -652,7 +647,7 @@ private fun ScriptsNavBarActions(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = Icons.Default.Add,
+                painter = painterResource(NexusIcons.Add),
                 contentDescription = AppStrings.get("scripts_add_desc", lang),
                 tint = IosBlue,
                 modifier = Modifier.size(LoonSizes.icon)
@@ -671,7 +666,7 @@ private fun ScriptsEmptyState(lang: String) {
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
-                imageVector = Icons.Default.Code,
+                painter = painterResource(NexusIcons.Code),
                 contentDescription = null,
                 tint = LoonTextMuted.copy(alpha = 0.4f),
                 modifier = Modifier.size(44.dp)
@@ -765,7 +760,7 @@ private fun ScriptTypeIconBadge(isRemote: Boolean) {
         contentAlignment = Alignment.Center
     ) {
         Icon(
-            imageVector = if (isRemote) Icons.Default.CloudDownload else Icons.Default.Code,
+            painter = painterResource(if (isRemote) NexusIcons.CloudDownload else NexusIcons.Code),
             contentDescription = null,
             tint = if (isRemote) IosBlue else IosOrange,
             modifier = Modifier.size(18.dp)
@@ -1742,14 +1737,14 @@ private fun ScriptEditorAccessoryBar(
         verticalAlignment = Alignment.CenterVertically
     ) {
         AccessoryBarIconButton(
-            icon = Icons.AutoMirrored.Filled.Undo,
+            iconRes = NexusIcons.Undo,
             contentDescription = AppStrings.get("undo_desc", lang),
             enabled = canUndo,
             shape = actionShape,
             onClick = onUndo
         )
         AccessoryBarIconButton(
-            icon = Icons.AutoMirrored.Filled.Redo,
+            iconRes = NexusIcons.Redo,
             contentDescription = AppStrings.get("redo_desc", lang),
             enabled = canRedo,
             shape = actionShape,
@@ -1795,7 +1790,7 @@ private fun ScriptEditorAccessoryBar(
 
 @Composable
 private fun AccessoryBarIconButton(
-    icon: ImageVector,
+    @DrawableRes iconRes: Int,
     contentDescription: String,
     enabled: Boolean,
     shape: Shape,
@@ -1810,7 +1805,7 @@ private fun AccessoryBarIconButton(
         contentAlignment = Alignment.Center
     ) {
         Icon(
-            imageVector = icon,
+            painter = painterResource(iconRes),
             contentDescription = contentDescription,
             tint = if (enabled) LoonTextPrimary else LoonTextMuted.copy(alpha = 0.35f),
             modifier = Modifier.size(18.dp)

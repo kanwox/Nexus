@@ -30,11 +30,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -50,6 +45,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
@@ -73,6 +69,7 @@ import com.github.mihomo.android.ui.components.CupertinoModalBottomSheet
 import com.github.mihomo.android.ui.components.CupertinoNavBar
 import com.github.mihomo.android.ui.components.CupertinoSearchBar
 import com.github.mihomo.android.ui.components.CupertinoTextField
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.components.CupertinoToast
 import com.github.mihomo.android.ui.components.IosHapticHelper
 import com.github.mihomo.android.ui.components.bounceOverscroll
@@ -344,7 +341,7 @@ private fun DnsScreenNavBar(
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Settings,
+                            painter = painterResource(NexusIcons.Settings),
                             contentDescription = AppStrings.get("settings_dns_section", lang),
                             tint = IosBlue,
                             modifier = Modifier.size(LoonSizes.icon)
@@ -414,7 +411,7 @@ private fun DnsDiagnosticsCard(
                         CupertinoActivityIndicator(size = 16.dp, color = IosBlue)
                     } else {
                         Icon(
-                            imageVector = Icons.Default.Search,
+                            painter = painterResource(NexusIcons.Search),
                             contentDescription = AppStrings.get("dns_query_placeholder", lang),
                             tint = LoonInfoText,
                             modifier = Modifier.size(LoonSizes.icon)
@@ -512,7 +509,7 @@ private fun DnsRecordsList(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
-                            imageVector = Icons.Default.Dns,
+                            painter = painterResource(NexusIcons.Dns),
                             contentDescription = null,
                             tint = LoonTextMuted.copy(alpha = 0.5f),
                             modifier = Modifier.size(44.dp)
@@ -675,7 +672,7 @@ private fun DnsCopyableFieldCard(
         )
         Spacer(modifier = Modifier.width(LoonSpacing.sm))
         Icon(
-            imageVector = Icons.Default.ContentCopy,
+            painter = painterResource(NexusIcons.ContentCopy),
             contentDescription = copyDesc,
             tint = IosBlue,
             modifier = Modifier.size(LoonSizes.iconSmall)

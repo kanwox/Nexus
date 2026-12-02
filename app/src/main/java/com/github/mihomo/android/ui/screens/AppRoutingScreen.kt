@@ -36,10 +36,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Apps
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -56,6 +52,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,6 +70,7 @@ import com.github.mihomo.android.ui.components.CupertinoActivityIndicator
 import com.github.mihomo.android.ui.components.CupertinoDivider
 import com.github.mihomo.android.ui.components.CupertinoGroupedSection
 import com.github.mihomo.android.ui.components.CupertinoNavBar
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.components.CupertinoSearchBar
 import com.github.mihomo.android.ui.components.CupertinoToast
 import com.github.mihomo.android.ui.components.IosHapticHelper
@@ -126,7 +124,7 @@ private fun AppRoutingMoreAction(
         contentAlignment = Alignment.Center
     ) {
         Icon(
-            imageVector = Icons.Default.MoreHoriz,
+            painter = painterResource(NexusIcons.MoreHoriz),
             contentDescription = AppStrings.get("more_actions_desc", lang),
             tint = LoonInfoText,
             modifier = Modifier.size(LoonSizes.icon)
@@ -408,7 +406,7 @@ private fun AppRoutingEmptyPlaceholder(message: String) {
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Icon(
-                imageVector = Icons.Default.Apps,
+                painter = painterResource(NexusIcons.Apps),
                 contentDescription = null,
                 tint = LoonTextMuted.copy(alpha = 0.5f),
                 modifier = Modifier.size(44.dp)
@@ -527,7 +525,7 @@ private fun ModeRow(
 
         if (isSelected) {
             Icon(
-                imageVector = Icons.Default.Check,
+                painter = painterResource(NexusIcons.Check),
                 contentDescription = null,
                 tint = LoonInfoText,
                 modifier = Modifier.size(LoonSizes.icon)
@@ -600,7 +598,7 @@ private fun AppItemCell(
         ) {
             if (isSelected) {
                 Icon(
-                    imageVector = Icons.Default.Check,
+                    painter = painterResource(NexusIcons.Check),
                     contentDescription = null,
                     tint = LoonOnAccent,
                     modifier = Modifier.size(13.dp)

@@ -294,8 +294,6 @@ internal class MainAppState(
     var blockThirdPartyDns by mutableStateOf(settingsManager.blockThirdPartyDns)
     var appRoutingDirty by mutableStateOf(false)
 
-    @Suppress("DEPRECATION")
-    var killSwitchEnabled by mutableStateOf(settingsManager.killSwitchEnabled)
     var allowBypassEnabled by mutableStateOf(settingsManager.allowBypassEnabled)
     var allowPrivateSubs by mutableStateOf(settingsManager.allowPrivateSubscriptionHosts)
     var mixedPort by mutableIntStateOf(settingsManager.mixedPort)
@@ -460,7 +458,6 @@ internal class MainAppState(
         dnsNameservers = settingsManager.dnsNameservers
         dnsFallbackServers = settingsManager.dnsFallbackServers
         blockThirdPartyDns = settingsManager.blockThirdPartyDns
-        killSwitchEnabled = settingsManager.killSwitchEnabled
         allowBypassEnabled = settingsManager.allowBypassEnabled
         allowPrivateSubs = settingsManager.allowPrivateSubscriptionHosts
         mixedPort = settingsManager.mixedPort

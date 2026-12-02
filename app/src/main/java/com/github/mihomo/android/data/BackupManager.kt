@@ -429,7 +429,7 @@ object BackupManager {
     internal val SETTINGS_SNAPSHOT_KEYS: List<String> = listOf(
         "tunnelMode", "tunStack", "perAppProxyMode", "selectedPackages", "bootOnStartup",
         "allowLan", "fakeIpEnabled", "ipv6Enabled", "allowLanPassword", "dnsIpv6Enabled",
-        "dnsNameservers", "dnsFallbackServers", "mixedPort", "tunMtu", "killSwitchEnabled",
+        "dnsNameservers", "dnsFallbackServers", "mixedPort", "tunMtu",
         "allowBypassEnabled", "allowPrivateSubscriptionHosts", "blockThirdPartyDns",
         "proxiesViewMode", "visibleShortcuts", "shortcutOrder", "scriptingEnabled",
         "showGroupIcons", "nodeColumns", "nodeSortMode", "logLevel", "themeMode",
@@ -956,8 +956,6 @@ private fun buildSettingsSnapshot(settings: SettingsManager): Map<String, String
     map["dnsFallbackServers"] = settings.dnsFallbackServers
     map["mixedPort"] = settings.mixedPort.toString()
     map["tunMtu"] = settings.tunMtu.toString()
-    @Suppress("DEPRECATION")
-    map["killSwitchEnabled"] = settings.killSwitchEnabled.toString()
     map["allowBypassEnabled"] = settings.allowBypassEnabled.toString()
     map["allowPrivateSubscriptionHosts"] = settings.allowPrivateSubscriptionHosts.toString()
     map["blockThirdPartyDns"] = settings.blockThirdPartyDns.toString()
@@ -1054,8 +1052,8 @@ private fun restoreDnsAndSecuritySettings(
     }
     map["mixedPort"]?.let { value -> value.toIntOrNull()?.let { settings.mixedPort = it } }
     map["tunMtu"]?.let { value -> value.toIntOrNull()?.let { settings.tunMtu = it } }
-    @Suppress("DEPRECATION")
-    map["killSwitchEnabled"]?.let { settings.killSwitchEnabled = it == "true" }
+    // Legacy backups may still contain "killSwitchEnabled"; ignore it safely since Android
+    // enforces VPN lockdown exclusively via OS Always-on VPN settings.
     map["allowBypassEnabled"]?.let { settings.allowBypassEnabled = it == "true" }
     map["allowPrivateSubscriptionHosts"]?.let { raw ->
         val decision = BackupManager.decideSecurityFlagRestore(

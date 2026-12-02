@@ -7,6 +7,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.io.IOException
 
 internal object ProfileStore {
     private const val TAG = "ProfileStore"
@@ -321,9 +322,12 @@ internal object ProfileStore {
             if (file.length() > 0L && backupFile != null) {
                 try {
                     ConfigManager.writeTextAtomic(backupFile, file.readText())
-                } catch (e: Throwable) {
+                } catch (e: IOException) {
                     stagedFile.delete()
-                    throw java.io.IOException("无法原子备份现有订阅配置，已中止本次更新以保护原配置", e)
+                    throw IOException("无法原子备份现有订阅配置，已中止本次更新以保护原配置", e)
+                } catch (e: SecurityException) {
+                    stagedFile.delete()
+                    throw IOException("无法原子备份现有订阅配置，已中止本次更新以保护原配置", e)
                 }
             }
             moveReplacingFile(stagedFile, file)

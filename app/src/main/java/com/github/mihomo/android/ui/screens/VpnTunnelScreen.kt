@@ -25,8 +25,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -40,6 +38,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -57,6 +56,7 @@ import com.github.mihomo.android.ui.components.CupertinoSingleSelectSheet
 import com.github.mihomo.android.ui.components.CupertinoSwitchCell
 import com.github.mihomo.android.ui.components.CupertinoTextField
 import com.github.mihomo.android.ui.components.CupertinoToast
+import com.github.mihomo.android.ui.components.NexusIcons
 import com.github.mihomo.android.ui.components.bounceOverscroll
 import com.github.mihomo.android.ui.theme.IosBlue
 import com.github.mihomo.android.ui.theme.IosGreen
@@ -77,7 +77,6 @@ data class VpnTunnelUiState(
     val tunMtu: Int,
     val mixedPort: Int,
     val ipv6Enabled: Boolean,
-    val killSwitchEnabled: Boolean = false,
     val allowBypassEnabled: Boolean,
     val allowPrivateSubs: Boolean,
     val bootOnStartup: Boolean
@@ -89,7 +88,6 @@ data class VpnTunnelCallbacks(
     val onTunMtuChanged: (Int) -> Unit,
     val onMixedPortChanged: (Int) -> Unit,
     val onIpv6EnabledChanged: (Boolean) -> Unit,
-    val onKillSwitchChanged: (Boolean) -> Unit = {},
     val onAllowBypassChanged: (Boolean) -> Unit,
     val onAllowPrivateSubsChanged: (Boolean) -> Unit,
     val onBootOnStartupChanged: (Boolean) -> Unit
@@ -228,7 +226,7 @@ private fun VpnLockdownBanner(lang: String) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(
-                imageVector = Icons.Default.Lock,
+                painter = painterResource(NexusIcons.Lock),
                 contentDescription = null,
                 tint = LoonInfoText,
                 modifier = Modifier.size(18.dp)

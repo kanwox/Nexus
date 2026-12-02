@@ -131,6 +131,10 @@ style:
         value: 'androidx\.compose\.material3\.FloatingActionButton'
       - reason: 'Import Material primitives explicitly; wildcard imports bypass the forbidden-control rules.'
         value: 'androidx\.compose\.material3\.\*'
+      - reason: 'Use Modifier.Node (ModifierNodeElement) instead of Modifier.composed.'
+        value: 'androidx\.compose\.ui\.composed'
+      - reason: 'Use NexusIcons local Material Symbols drawables instead of material-icons.'
+        value: 'androidx\.compose\.material\.icons\..*'
   LoopWithTooManyJumpStatements:
     active: false
   MagicNumber:
