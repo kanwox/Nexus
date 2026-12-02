@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,8 +25,6 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -39,10 +38,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.github.mihomo.android.i18n.AppStrings
@@ -99,7 +100,8 @@ fun CupertinoActionSheet(
         contentColor = LoonTextPrimary,
         tonalElevation = 0.dp,
         shape = RoundedCornerShape(LoonRadii.card),
-        dragHandle = null
+        dragHandle = null,
+        contentWindowInsets = { WindowInsets(0) }
     ) {
         Box(
             modifier = Modifier.fillMaxWidth(),
@@ -446,6 +448,7 @@ fun CupertinoModalBottomSheet(
         sheetState = sheetState,
         containerColor = LoonCard,
         shape = RoundedCornerShape(topStart = LoonRadii.sheet, topEnd = LoonRadii.sheet),
+        contentWindowInsets = { WindowInsets(0) },
         dragHandle = {
             Box(
                 modifier = Modifier
@@ -492,7 +495,7 @@ private fun ModalSheetHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(LoonSizes.touchTargetMin)
+            .heightIn(min = LoonSizes.touchTargetMin)
             .padding(horizontal = LoonSpacing.lg),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
@@ -509,7 +512,11 @@ private fun ModalSheetHeader(
                 text = title,
                 style = LoonTextStyles.navTitle(),
                 color = LoonTextPrimary,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .padding(horizontal = LoonSpacing.xs)
             )
         }
 
@@ -523,9 +530,8 @@ private fun ModalSheetHeader(
                 val haptic = rememberIosHaptic()
                 Box(
                     modifier = Modifier
-                        .height(LoonSizes.touchTargetMin)
+                        .heightIn(min = LoonSizes.touchTargetMin)
                         .clip(RoundedCornerShape(LoonRadii.control))
-                        .iosFocusRing(RoundedCornerShape(LoonRadii.control))
                         .iosPressable {
                             haptic.lightTick()
                             onDone()
@@ -624,7 +630,7 @@ private fun <T> SingleSelectOptionRow(
         if (isSelected) {
             Spacer(modifier = Modifier.width(LoonSpacing.md))
             Icon(
-                imageVector = Icons.Default.Check,
+                painter = painterResource(NexusIcons.Check),
                 contentDescription = null,
                 tint = LoonInfoText,
                 modifier = Modifier.size(LoonSizes.icon)

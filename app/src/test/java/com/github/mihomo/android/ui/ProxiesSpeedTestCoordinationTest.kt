@@ -23,6 +23,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
@@ -73,7 +74,8 @@ private fun assertNoGapAfterTesting(
 private class CoordinationHarness(
     initialScopeId: String,
     parsedProfile: ParsedProfile,
-    coreOps: SpeedTestCoreOps
+    coreOps: SpeedTestCoreOps,
+    singleNodeConcurrency: Int = 6
 ) : AutoCloseable {
     private val mainExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "test-main-ui").apply { isDaemon = true }
@@ -114,7 +116,8 @@ private class CoordinationHarness(
             scope = scope,
             host = adapter,
             ioDispatcher = Dispatchers.IO,
-            coreOps = coreOps
+            coreOps = coreOps,
+            singleNodeConcurrency = singleNodeConcurrency
         )
     }
 
@@ -275,6 +278,7 @@ class ProxiesSpeedTestCoordinationTest {
     @Test
     fun `runSpeedTestForGroup streams per-node completion with zero gap before sweep ends`() {
         val parsed = buildSampleProxyProfile()
+        val allowFirstLeaf = CompletableDeferred<Unit>()
         val firstLeafEmitted = CountDownLatch(1)
         val allowSecondLeaf = CompletableDeferred<Unit>()
         val coreOps = SpeedTestCoreOps(
@@ -283,6 +287,7 @@ class ProxiesSpeedTestCoordinationTest {
             healthCheckGroup = { groupName, onProgress ->
                 when (groupName) {
                     "Proxy" -> {
+                        allowFirstLeaf.await()
                         onProgress("HK 01", 33)
                         firstLeafEmitted.countDown()
                         allowSecondLeaf.await()
@@ -290,6 +295,7 @@ class ProxiesSpeedTestCoordinationTest {
                         mapOf("HK 01" to 33, "JP 01" to -1)
                     }
                     "Auto" -> {
+                        allowFirstLeaf.await()
                         onProgress("US 01", 75)
                         mapOf("US 01" to 75)
                     }
@@ -301,6 +307,12 @@ class ProxiesSpeedTestCoordinationTest {
         val harness = CoordinationHarness("p1", parsed, coreOps)
         try {
             val job = harness.engine.runSpeedTestForGroup("Proxy", isAutoTest = false)
+            assertTrue(
+                harness.awaitFramesMatching { list ->
+                    list.any { frame -> frame.testing.contains("Proxy:HK 01") }
+                }
+            )
+            allowFirstLeaf.complete(Unit)
             assertTrue(firstLeafEmitted.await(3, TimeUnit.SECONDS))
 
             assertTrue(
@@ -329,6 +341,7 @@ class ProxiesSpeedTestCoordinationTest {
             assertNoGapAfterTesting(snapshotFrames, "Proxy:HK 01", "Proxy:HK 01", SpeedTestState.Success(33))
             assertNoGapAfterTesting(snapshotFrames, "Proxy:JP 01", "Proxy:JP 01", SpeedTestState.Timeout)
         } finally {
+            allowFirstLeaf.complete(Unit)
             allowSecondLeaf.complete(Unit)
             harness.close()
         }
@@ -491,6 +504,125 @@ class ProxiesSpeedTestCoordinationTest {
                 }
             }
             assertEquals(SpeedTestState.Success(21), store.delayCache["G"])
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `cancelAll cancels in-flight manual group and single-node speed tests`() {
+        val parsed = buildSampleProxyProfile()
+        val groupStarted = CountDownLatch(1)
+        val singleStarted = CountDownLatch(1)
+        val groupCancelled = CountDownLatch(1)
+        val singleCancelled = CountDownLatch(1)
+        val blocker = CompletableDeferred<Unit>()
+        val coreOps = SpeedTestCoreOps(
+            isCoreLoaded = { true },
+            ensureCoreLoaded = { },
+            healthCheckGroup = { _, _ ->
+                groupStarted.countDown()
+                try {
+                    blocker.await()
+                    emptyMap()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    groupCancelled.countDown()
+                    throw e
+                }
+            },
+            testProxyDelay = { _, _ ->
+                singleStarted.countDown()
+                try {
+                    blocker.await()
+                    42
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    singleCancelled.countDown()
+                    throw e
+                }
+            },
+            queryGroup = { groupName -> parsed.groups[groupName] }
+        )
+        val harness = CoordinationHarness("p1", parsed, coreOps)
+        try {
+            harness.engine.runSpeedTestForGroup("Auto", isAutoTest = false)
+            harness.engine.runSpeedTestForSingleNode("Proxy", "HK 01")
+            assertTrue(groupStarted.await(3, TimeUnit.SECONDS))
+            assertTrue(singleStarted.await(3, TimeUnit.SECONDS))
+
+            harness.engine.cancelAll()
+
+            assertTrue("Manual group test must be cancelled by cancelAll()", groupCancelled.await(3, TimeUnit.SECONDS))
+            assertTrue(
+                "Manual single-node test must be cancelled by cancelAll()",
+                singleCancelled.await(3, TimeUnit.SECONDS)
+            )
+            assertTrue(
+                harness.awaitFramesMatching { list ->
+                    val last = list.lastOrNull() ?: return@awaitFramesMatching false
+                    last.testing.isEmpty()
+                }
+            )
+        } finally {
+            blocker.complete(Unit)
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `single-node speed tests respect concurrency semaphore limit`() {
+        val nodes = (1..6).map { i -> Proxy("Node-$i") }
+        val parsed = ParsedProfile(
+            groupNames = listOf("Proxy"),
+            groups = mapOf("Proxy" to ProxyGroup(type = "Selector", now = "Node-1", proxies = nodes))
+        )
+        val active = AtomicInteger(0)
+        val peak = AtomicInteger(0)
+        val completed = CountDownLatch(nodes.size)
+        val coreOps = SpeedTestCoreOps(
+            isCoreLoaded = { true },
+            ensureCoreLoaded = { },
+            testProxyDelay = { _, _ ->
+                val cur = active.incrementAndGet()
+                peak.accumulateAndGet(cur, ::maxOf)
+                kotlinx.coroutines.delay(40L)
+                active.decrementAndGet()
+                completed.countDown()
+                55
+            },
+            queryGroup = { groupName -> parsed.groups[groupName] }
+        )
+        val harness = CoordinationHarness("p1", parsed, coreOps, singleNodeConcurrency = 2)
+        try {
+            nodes.forEach { proxy -> harness.engine.runSpeedTestForSingleNode("Proxy", proxy.name) }
+            assertTrue(completed.await(5, TimeUnit.SECONDS))
+            assertTrue("Expected peak concurrency <= 2, got ${peak.get()}", peak.get() <= 2)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun `same scopeId with stale scopeEpoch cannot pollute delayCache after reload`() {
+        val harness = CoordinationHarness("sameProfile", ParsedProfile(), SpeedTestCoreOps())
+        try {
+            val store = harness.cacheStore
+            val staleEpoch = harness.scopeEpoch.get()
+            // Simulate profile refresh/reset on the SAME profile id (epoch bumps, scopeId unchanged).
+            harness.scopeEpoch.incrementAndGet()
+            store.invalidateDelayCache("sameProfile", force = true)
+            store.clearTestingNodes()
+            store.addTestingKey("Proxy:HK 01")
+            harness.drainMain()
+
+            store.recordDelayInScope("sameProfile", "Proxy:HK 01", 88, expectedScopeEpoch = staleEpoch)
+            store.completeProbeInScope("sameProfile", "Proxy", "HK 01", 88, expectedScopeEpoch = staleEpoch)
+            store.completeGroupInScope("sameProfile", "Proxy", 88, listOf("HK 01"), expectedScopeEpoch = staleEpoch)
+            store.finishGroupTestingInScope("sameProfile", "Proxy", listOf("HK 01"), expectedScopeEpoch = staleEpoch)
+            harness.drainMain()
+
+            assertTrue("Stale epoch must not clear new epoch's testing key", store.isTesting("Proxy:HK 01"))
+            assertFalse("Stale epoch must not write delayCache", store.delayCache.containsKey("Proxy:HK 01"))
+            assertFalse("Stale epoch must not write group delay", store.delayCache.containsKey("Proxy"))
         } finally {
             harness.close()
         }

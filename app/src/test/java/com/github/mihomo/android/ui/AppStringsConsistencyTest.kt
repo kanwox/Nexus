@@ -69,4 +69,34 @@ class AppStringsConsistencyTest {
             assertFalse("Icon description should not advertise SVG: $desc", desc.contains("SVG", ignoreCase = true))
         }
     }
+
+    @Test
+    fun `wave 2 agreed localization keys exist in all three languages`() {
+        val requiredKeys = listOf(
+            "lan_password_required_error",
+            "lan_password_save_failed",
+            "lan_password_generate",
+            "local_network_permission_required",
+            "vpn_lockdown_active_banner",
+            "vpn_always_on_active_badge",
+            "core_reset_timeout_error",
+            "core_force_gc",
+            "core_force_gc_done",
+            "core_geo_build_date",
+            "dns_query_placeholder",
+            "dns_flush_cache",
+            "dns_flush_fakeip",
+            "dns_flush_done",
+            "proxies_search_placeholder",
+            "proxies_filter_available_only",
+            "qr_camera_unavailable"
+        )
+        for (key in requiredKeys) {
+            assertTrue("Missing zh key: $key", AppStrings.zhAll.containsKey(key))
+            assertTrue("Missing en key: $key", AppStrings.enAll.containsKey(key))
+            assertTrue("Missing ru key: $key", AppStrings.ruAll.containsKey(key))
+        }
+        assertTrue(AppStrings.zhAll.getValue("backup_import_confirm").contains("合并"))
+        assertTrue(AppStrings.enAll.getValue("backup_import_confirm").contains("merged", ignoreCase = true))
+    }
 }

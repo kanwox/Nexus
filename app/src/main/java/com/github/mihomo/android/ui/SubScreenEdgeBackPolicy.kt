@@ -7,6 +7,7 @@ import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -402,7 +403,9 @@ internal fun rememberSubScreenEdgeBackController(
             coroutineScope = env.coroutineScope
         )
     }
-    controller.fallbackSweepWidthPx = fallbackSweepWidthPx
-    controller.reduceMotion = reduceMotion
+    SideEffect {
+        controller.fallbackSweepWidthPx = fallbackSweepWidthPx
+        controller.reduceMotion = reduceMotion
+    }
     return controller
 }

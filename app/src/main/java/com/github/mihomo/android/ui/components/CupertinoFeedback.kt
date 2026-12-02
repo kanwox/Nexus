@@ -22,15 +22,11 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -38,12 +34,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.nativeClipboardManager
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.github.mihomo.android.ui.theme.LocalLoonColors
 import com.github.mihomo.android.ui.theme.LocalReduceMotion
 import com.github.mihomo.android.ui.theme.LoonDangerText
@@ -121,7 +120,7 @@ fun Context.showCupertinoToast(
 fun CupertinoToastHost(
     modifier: Modifier = Modifier
 ) {
-    val toastData by CupertinoToast.currentToast.collectAsState()
+    val toastData by CupertinoToast.currentToast.collectAsStateWithLifecycle()
     val haptic = rememberIosHaptic()
     val reduceMotion = LocalReduceMotion.current
 
@@ -197,20 +196,29 @@ private fun CupertinoToastPill(data: CupertinoToastData) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center
             ) {
-                val iconVector = data.icon ?: if (data.isDestructive) Icons.Default.Clear else Icons.Default.Check
                 val iconTint = if (data.isDestructive) LoonDangerText else LoonSuccessText
-                Icon(
-                    imageVector = iconVector,
-                    contentDescription = null,
-                    tint = iconTint,
-                    modifier = Modifier.size(LoonSizes.iconSmall)
-                )
+                if (data.icon != null) {
+                    Icon(
+                        imageVector = data.icon,
+                        contentDescription = null,
+                        tint = iconTint,
+                        modifier = Modifier.size(LoonSizes.iconSmall)
+                    )
+                } else {
+                    Icon(
+                        painter = painterResource(if (data.isDestructive) NexusIcons.Clear else NexusIcons.Check),
+                        contentDescription = null,
+                        tint = iconTint,
+                        modifier = Modifier.size(LoonSizes.iconSmall)
+                    )
+                }
                 Spacer(modifier = Modifier.width(LoonSpacing.sm))
                 Text(
                     text = data.message,
                     color = LocalLoonColors.current.textPrimary,
                     style = LoonTextStyles.toast(),
                     maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.Center
                 )
             }

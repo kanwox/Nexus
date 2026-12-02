@@ -10,7 +10,6 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -27,9 +26,7 @@ val LocalWindowWidthClass = staticCompositionLocalOf { WindowWidthClass.COMPACT 
 @Composable
 @ReadOnlyComposable
 fun rememberWindowWidthClass(): WindowWidthClass {
-    val windowInfo = LocalWindowInfo.current
-    val density = LocalDensity.current
-    val widthDp = with(density) { windowInfo.containerSize.width.toDp() }
+    val widthDp = LocalWindowInfo.current.containerDpSize.width
     return when {
         widthDp < 600.dp -> WindowWidthClass.COMPACT
         widthDp < 840.dp -> WindowWidthClass.MEDIUM

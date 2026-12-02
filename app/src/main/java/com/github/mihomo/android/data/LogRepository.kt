@@ -1,5 +1,6 @@
 package com.github.mihomo.android.data
 
+import androidx.compose.runtime.Immutable
 import com.github.kr328.clash.common.Global
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -22,6 +23,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
+@Immutable
 data class LogEntry(
     val id: Long,
     val timestamp: Long = System.currentTimeMillis(),

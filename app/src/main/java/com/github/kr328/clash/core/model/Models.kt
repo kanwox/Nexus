@@ -1,9 +1,11 @@
 package com.github.kr328.clash.core.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 
 typealias Traffic = Long
 
+@Immutable
 @Serializable
 data class Proxy(
     val name: String,
@@ -11,9 +13,10 @@ data class Proxy(
     val subtitle: String = "",
     val type: String = "Shadowsocks",
     val delay: Int = -1,
-    var isGroup: Boolean = false,
+    val isGroup: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class ProxyGroup(
     val type: String,
@@ -26,6 +29,7 @@ enum class ProxySort {
     Default, Title, Delay
 }
 
+@Immutable
 @Serializable
 data class TunnelState(
     val mode: String = "rule",

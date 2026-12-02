@@ -7,6 +7,7 @@ import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -23,12 +24,15 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.IndicationNodeFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.FocusInteraction
+import androidx.compose.foundation.interaction.InteractionSource
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -53,39 +57,49 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicSecureTextField
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBackIos
-import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Search
+import androidx.compose.foundation.text.input.TextFieldLineLimits
+import androidx.compose.foundation.text.input.TextFieldState
+import androidx.compose.foundation.text.input.TextObfuscationMode
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusEventModifierNode
+import androidx.compose.ui.focus.FocusState
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.ContentDrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.DelegatableNode
+import androidx.compose.ui.node.DrawModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.node.invalidateDraw
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
@@ -96,6 +110,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import com.github.mihomo.android.i18n.AppStrings
 import com.github.mihomo.android.i18n.LocalAppLanguage
 import com.github.mihomo.android.ui.theme.IosBlue
@@ -175,17 +191,177 @@ class IosHapticHelper(private val view: android.view.View) {
 // =============================================================================
 
 /**
- * Visible keyboard/D-pad focus. The global [NoIndication] removes ripples, so a focus ring is
- * the only affordance keyboard and switch-access users get.
+ * Visible keyboard/D-pad focus ring backed by [Modifier.Node]. The global [NoIndication] removes
+ * ripples, so a focus ring is the primary affordance keyboard and switch-access users get.
  */
 fun Modifier.iosFocusRing(
     shape: Shape = RoundedCornerShape(LoonRadii.control)
-): Modifier = composed {
-    var focused by remember { mutableStateOf(false) }
-    val ring = LoonFocusRing
-    this
-        .onFocusChanged { state -> focused = state.isFocused }
-        .then(if (focused) Modifier.border(2.dp, ring, shape) else Modifier)
+): Modifier = this.then(IosFocusRingElement(shape = shape))
+
+private data class IosFocusRingElement(
+    val shape: Shape
+) : ModifierNodeElement<IosFocusRingNode>() {
+    override fun create(): IosFocusRingNode = IosFocusRingNode(shape)
+
+    override fun update(node: IosFocusRingNode) {
+        if (node.shape != shape) {
+            node.shape = shape
+            node.invalidateDraw()
+        }
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "iosFocusRing"
+        properties["shape"] = shape
+    }
+}
+
+private class IosFocusRingNode(
+    var shape: Shape
+) : Modifier.Node(), FocusEventModifierNode, DrawModifierNode, CompositionLocalConsumerModifierNode {
+    private var isFocused: Boolean = false
+
+    override fun onFocusEvent(focusState: FocusState) {
+        val next = focusState.isFocused
+        if (isFocused != next) {
+            isFocused = next
+            invalidateDraw()
+        }
+    }
+
+    override fun ContentDrawScope.draw() {
+        drawContent()
+        if (!isFocused) return
+        val ringColor = currentValueOf(LocalLoonColors).focusRing
+        val strokeWidth = 2.dp.toPx()
+        val half = strokeWidth / 2f
+        val insetSize = Size(
+            width = (size.width - strokeWidth).coerceAtLeast(0f),
+            height = (size.height - strokeWidth).coerceAtLeast(0f)
+        )
+        val outline = shape.createOutline(insetSize, layoutDirection, this)
+        translate(left = half, top = half) {
+            drawOutline(
+                outline = outline,
+                color = ringColor,
+                style = Stroke(width = strokeWidth)
+            )
+        }
+    }
+}
+
+private data class IosPressIndication(
+    val enabled: Boolean,
+    val pressedScale: Float
+) : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode =
+        IosPressIndicationNode(interactionSource, enabled, pressedScale)
+}
+
+private class IosPressIndicationNode(
+    private val interactionSource: InteractionSource,
+    private val enabled: Boolean,
+    private val pressedScale: Float
+) : Modifier.Node(), DrawModifierNode, CompositionLocalConsumerModifierNode {
+    private val scaleAnim = Animatable(1f)
+    private var animJob: Job? = null
+
+    override fun onAttach() {
+        coroutineScope.launch {
+            var pressCount = 0
+            interactionSource.interactions.collect { interaction ->
+                when (interaction) {
+                    is PressInteraction.Press -> pressCount++
+                    is PressInteraction.Release, is PressInteraction.Cancel ->
+                        pressCount = (pressCount - 1).coerceAtLeast(0)
+                }
+                val reduceMotion = currentValueOf(LocalReduceMotion)
+                val target = if (enabled && pressCount > 0 && !reduceMotion) pressedScale else 1f
+                animJob?.cancel()
+                animJob = coroutineScope.launch {
+                    if (reduceMotion) {
+                        scaleAnim.snapTo(target)
+                    } else {
+                        scaleAnim.animateTo(
+                            targetValue = target,
+                            animationSpec = spring(
+                                dampingRatio = LoonMotion.pressDampingRatio,
+                                stiffness = LoonMotion.pressStiffness
+                            )
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDetach() {
+        animJob?.cancel()
+        animJob = null
+    }
+
+    override fun ContentDrawScope.draw() {
+        val currentScale = scaleAnim.value
+        if (currentScale != 1f) {
+            scale(scaleX = currentScale, scaleY = currentScale, pivot = center) {
+                this@draw.drawContent()
+            }
+        } else {
+            drawContent()
+        }
+    }
+}
+
+private data class IosHighlightIndication(
+    val enabled: Boolean,
+    val highlightColor: Color?
+) : IndicationNodeFactory {
+    override fun create(interactionSource: InteractionSource): DelegatableNode =
+        IosHighlightIndicationNode(interactionSource, enabled, highlightColor)
+}
+
+private class IosHighlightIndicationNode(
+    private val interactionSource: InteractionSource,
+    private val enabled: Boolean,
+    private val highlightColor: Color?
+) : Modifier.Node(), DrawModifierNode, CompositionLocalConsumerModifierNode {
+    private var isPressed: Boolean = false
+    private var isFocused: Boolean = false
+
+    override fun onAttach() {
+        coroutineScope.launch {
+            var pressCount = 0
+            var focusCount = 0
+            interactionSource.interactions.collect { interaction ->
+                when (interaction) {
+                    is PressInteraction.Press -> pressCount++
+                    is PressInteraction.Release, is PressInteraction.Cancel ->
+                        pressCount = (pressCount - 1).coerceAtLeast(0)
+                    is FocusInteraction.Focus -> focusCount++
+                    is FocusInteraction.Unfocus -> focusCount = (focusCount - 1).coerceAtLeast(0)
+                }
+                val nextPressed = pressCount > 0
+                val nextFocused = focusCount > 0
+                if (isPressed != nextPressed || isFocused != nextFocused) {
+                    isPressed = nextPressed
+                    isFocused = nextFocused
+                    invalidateDraw()
+                }
+            }
+        }
+    }
+
+    override fun ContentDrawScope.draw() {
+        val bgColor = when {
+            enabled && isPressed -> highlightColor ?: currentValueOf(LocalLoonColors).tertiaryBg.copy(alpha = 0.65f)
+            enabled && isFocused -> currentValueOf(LocalLoonColors).focusRing.copy(alpha = 0.10f)
+            else -> Color.Transparent
+        }
+        if (bgColor != Color.Transparent) {
+            drawRect(color = bgColor)
+        }
+        drawContent()
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -193,52 +369,29 @@ fun Modifier.iosPressable(
     enabled: Boolean = true,
     pressedScale: Float = LoonMotion.pressScale,
     focusShape: Shape? = RoundedCornerShape(LoonRadii.control),
+    role: Role? = Role.Button,
     onLongClick: (() -> Unit)? = null,
     onClick: (() -> Unit)? = null
-): Modifier = composed {
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    val reduceMotion = LocalReduceMotion.current
-
-    val scale by animateFloatAsState(
-        targetValue = if (enabled && isPressed && !reduceMotion) pressedScale else 1.0f,
-        animationSpec = if (reduceMotion) {
-            snap()
-        } else {
-            spring(
-                dampingRatio = LoonMotion.pressDampingRatio,
-                stiffness = LoonMotion.pressStiffness
-            )
-        },
-        label = "ios_press_scale"
-    )
-
-    this
-        .graphicsLayer {
-            scaleX = scale
-            scaleY = scale
-        }
-        .then(if (focusShape != null) Modifier.iosFocusRing(focusShape) else Modifier)
-        .then(
-            if (onClick != null && onLongClick != null) {
-                Modifier.combinedClickable(
-                    interactionSource = interactionSource,
-                    indication = null,
-                    enabled = enabled,
-                    onLongClick = onLongClick,
-                    onClick = onClick
-                )
-            } else if (onClick != null) {
-                Modifier.clickable(
-                    interactionSource = interactionSource,
-                    indication = null,
-                    enabled = enabled,
-                    onClick = onClick
-                )
-            } else {
-                Modifier
-            }
+): Modifier {
+    val withFocus = if (focusShape != null) this.iosFocusRing(focusShape) else this
+    return when {
+        onClick != null && onLongClick != null -> withFocus.combinedClickable(
+            interactionSource = null,
+            indication = IosPressIndication(enabled = enabled, pressedScale = pressedScale),
+            enabled = enabled,
+            role = role,
+            onLongClick = onLongClick,
+            onClick = onClick
         )
+        onClick != null -> withFocus.clickable(
+            interactionSource = null,
+            indication = IosPressIndication(enabled = enabled, pressedScale = pressedScale),
+            enabled = enabled,
+            role = role,
+            onClick = onClick
+        )
+        else -> withFocus
+    }
 }
 
 /**
@@ -248,37 +401,21 @@ fun Modifier.iosHighlightPressable(
     enabled: Boolean = true,
     highlightColor: Color? = null,
     focusShape: Shape? = null,
+    role: Role? = Role.Button,
     onClick: (() -> Unit)? = null
-): Modifier = composed {
-    val interactionSource = remember { MutableInteractionSource() }
-    val isPressed by interactionSource.collectIsPressedAsState()
-    var focused by remember { mutableStateOf(false) }
-    val defaultHighlight = LocalLoonColors.current.tertiaryBg.copy(alpha = 0.65f)
-    val color = highlightColor ?: defaultHighlight
-    val focusHighlight = LoonFocusRing.copy(alpha = 0.10f)
-
-    this
-        .background(
-            when {
-                enabled && isPressed -> color
-                enabled && focused -> focusHighlight
-                else -> Color.Transparent
-            }
+): Modifier {
+    val withFocus = if (focusShape != null) this.iosFocusRing(focusShape) else this
+    return if (onClick != null) {
+        withFocus.clickable(
+            interactionSource = null,
+            indication = IosHighlightIndication(enabled = enabled, highlightColor = highlightColor),
+            enabled = enabled,
+            role = role,
+            onClick = onClick
         )
-        .onFocusChanged { state -> focused = state.isFocused }
-        .then(if (focusShape != null) Modifier.iosFocusRing(focusShape) else Modifier)
-        .then(
-            if (onClick != null) {
-                Modifier.clickable(
-                    interactionSource = interactionSource,
-                    indication = null,
-                    enabled = enabled,
-                    onClick = onClick
-                )
-            } else {
-                Modifier
-            }
-        )
+    } else {
+        withFocus
+    }
 }
 
 // =============================================================================
@@ -632,25 +769,28 @@ private fun CupertinoCellTrailing(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.End
     ) {
+        val hasValue = !value.isNullOrBlank()
+        if (hasValue) {
+            Text(
+                text = value,
+                color = LoonTextSecondary,
+                style = LoonTextStyles.value()
+            )
+        }
         if (trailing != null) {
+            if (hasValue) {
+                Spacer(modifier = Modifier.width(LoonSpacing.sm))
+            }
             trailing()
-        } else {
-            if (!value.isNullOrBlank()) {
-                Text(
-                    text = value,
-                    color = LoonTextSecondary,
-                    style = LoonTextStyles.value()
-                )
-            }
-            if (showChevron) {
-                Spacer(modifier = Modifier.width(LoonSpacing.xs))
-                Icon(
-                    imageVector = Icons.Default.ChevronRight,
-                    contentDescription = null,
-                    tint = LoonChevronTint,
-                    modifier = Modifier.size(LoonSizes.iconSmall)
-                )
-            }
+        }
+        if (showChevron) {
+            Spacer(modifier = Modifier.width(LoonSpacing.xs))
+            Icon(
+                painter = painterResource(NexusIcons.ChevronRight),
+                contentDescription = null,
+                tint = LoonChevronTint,
+                modifier = Modifier.size(LoonSizes.iconSmall)
+            )
         }
     }
 }
@@ -854,7 +994,7 @@ private fun CupertinoNavBackButton(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Icon(
-            imageVector = Icons.AutoMirrored.Filled.ArrowBackIos,
+            painter = painterResource(NexusIcons.ArrowBackIos),
             contentDescription = if (backLabel.isNullOrBlank()) AppStrings.get("back", lang) else null,
             tint = LoonInfoText,
             modifier = Modifier.size(17.dp)
@@ -1067,7 +1207,7 @@ fun CupertinoSearchBar(
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
     placeholder: String = AppStrings.get("search_placeholder", LocalAppLanguage.current),
-    leadingIcon: ImageVector = Icons.Default.Search
+    leadingIcon: ImageVector? = null
 ) {
     val haptic = rememberIosHaptic()
     val visualHeight = (16f * LocalDensity.current.fontScale + 22f).dp.coerceAtLeast(38.dp)
@@ -1095,12 +1235,21 @@ fun CupertinoSearchBar(
                     ),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    imageVector = leadingIcon,
-                    contentDescription = null,
-                    tint = LoonTextSecondary,
-                    modifier = Modifier.size(17.dp)
-                )
+                if (leadingIcon != null) {
+                    Icon(
+                        imageVector = leadingIcon,
+                        contentDescription = null,
+                        tint = LoonTextSecondary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                } else {
+                    Icon(
+                        painter = painterResource(NexusIcons.Search),
+                        contentDescription = null,
+                        tint = LoonTextSecondary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
                 Spacer(modifier = Modifier.width(7.dp))
                 Box(
                     modifier = Modifier
@@ -1166,7 +1315,7 @@ private fun SearchClearButton(
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = Icons.Default.Clear,
+                painter = painterResource(NexusIcons.Clear),
                 contentDescription = AppStrings.get("clear", LocalAppLanguage.current),
                 tint = LoonOnAccent,
                 modifier = Modifier.size(12.dp)
@@ -1178,6 +1327,47 @@ private fun SearchClearButton(
 // =============================================================================
 // Authentic Cupertino Text Field (iOS grouped form input)
 // =============================================================================
+
+@Composable
+private fun CupertinoTextFieldDecorator(
+    isEmpty: Boolean,
+    placeholder: String,
+    leadingIcon: (@Composable () -> Unit)?,
+    trailingIcon: (@Composable () -> Unit)?,
+    innerTextField: @Composable () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = LoonSizes.touchTargetMin)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (leadingIcon != null) {
+            leadingIcon()
+            Spacer(modifier = Modifier.width(8.dp))
+        }
+
+        Box(
+            modifier = Modifier.weight(1f),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            if (isEmpty && placeholder.isNotBlank()) {
+                Text(
+                    text = placeholder,
+                    color = LoonTextMuted,
+                    style = LoonTextStyles.input()
+                )
+            }
+            innerTextField()
+        }
+
+        if (trailingIcon != null) {
+            Spacer(modifier = Modifier.width(8.dp))
+            trailingIcon()
+        }
+    }
+}
 
 @Composable
 fun CupertinoTextField(
@@ -1192,57 +1382,108 @@ fun CupertinoTextField(
     leadingIcon: (@Composable () -> Unit)? = null,
     trailingIcon: (@Composable () -> Unit)? = null
 ) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
-        color = LoonTertiaryBg
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(min = 42.dp)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (leadingIcon != null) {
-                leadingIcon()
-                Spacer(modifier = Modifier.width(8.dp))
-            }
-
-            Box(
-                modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.CenterStart
-            ) {
-                if (value.isEmpty() && placeholder.isNotBlank()) {
-                    Text(
-                        text = placeholder,
-                        color = LoonTextMuted,
-                        style = LoonTextStyles.input()
-                    )
-                }
-
-                BasicTextField(
-                    value = value,
-                    onValueChange = onValueChange,
-                    singleLine = singleLine,
-                    maxLines = maxLines,
-                    visualTransformation = visualTransformation,
-                    keyboardOptions = keyboardOptions,
-                    textStyle = LoonTextStyles.input().copy(
-                        color = LoonTextPrimary,
-                        fontWeight = FontWeight.Normal
-                    ),
-                    cursorBrush = SolidColor(LoonInfoText),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-
-            if (trailingIcon != null) {
-                Spacer(modifier = Modifier.width(8.dp))
-                trailingIcon()
-            }
+    val fieldShape = RoundedCornerShape(LoonRadii.control)
+    BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        singleLine = singleLine,
+        maxLines = maxLines,
+        visualTransformation = visualTransformation,
+        keyboardOptions = keyboardOptions,
+        textStyle = LoonTextStyles.input().copy(
+            color = LoonTextPrimary,
+            fontWeight = FontWeight.Normal
+        ),
+        cursorBrush = SolidColor(LoonInfoText),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(fieldShape)
+            .background(LoonTertiaryBg)
+            .iosFocusRing(fieldShape),
+        decorationBox = { innerTextField ->
+            CupertinoTextFieldDecorator(
+                isEmpty = value.isEmpty(),
+                placeholder = placeholder,
+                leadingIcon = leadingIcon,
+                trailingIcon = trailingIcon,
+                innerTextField = innerTextField
+            )
         }
-    }
+    )
+}
+
+@Composable
+fun CupertinoTextField(
+    state: TextFieldState,
+    modifier: Modifier = Modifier,
+    placeholder: String = "",
+    lineLimits: TextFieldLineLimits = TextFieldLineLimits.SingleLine,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    leadingIcon: (@Composable () -> Unit)? = null,
+    trailingIcon: (@Composable () -> Unit)? = null
+) {
+    val fieldShape = RoundedCornerShape(LoonRadii.control)
+    BasicTextField(
+        state = state,
+        lineLimits = lineLimits,
+        keyboardOptions = keyboardOptions,
+        textStyle = LoonTextStyles.input().copy(
+            color = LoonTextPrimary,
+            fontWeight = FontWeight.Normal
+        ),
+        cursorBrush = SolidColor(LoonInfoText),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(fieldShape)
+            .background(LoonTertiaryBg)
+            .iosFocusRing(fieldShape),
+        decorator = { innerTextField ->
+            CupertinoTextFieldDecorator(
+                isEmpty = state.text.isEmpty(),
+                placeholder = placeholder,
+                leadingIcon = leadingIcon,
+                trailingIcon = trailingIcon,
+                innerTextField = innerTextField
+            )
+        }
+    )
+}
+
+@Composable
+fun CupertinoSecureTextField(
+    state: TextFieldState,
+    modifier: Modifier = Modifier,
+    placeholder: String = "",
+    textObfuscationMode: TextObfuscationMode = TextObfuscationMode.RevealLastTyped,
+    keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
+    leadingIcon: (@Composable () -> Unit)? = null,
+    trailingIcon: (@Composable () -> Unit)? = null
+) {
+    val fieldShape = RoundedCornerShape(LoonRadii.control)
+    BasicSecureTextField(
+        state = state,
+        textObfuscationMode = textObfuscationMode,
+        keyboardOptions = keyboardOptions,
+        textStyle = LoonTextStyles.input().copy(
+            color = LoonTextPrimary,
+            fontWeight = FontWeight.Normal
+        ),
+        cursorBrush = SolidColor(LoonInfoText),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(fieldShape)
+            .background(LoonTertiaryBg)
+            .iosFocusRing(fieldShape),
+        decorator = { innerTextField ->
+            CupertinoTextFieldDecorator(
+                isEmpty = state.text.isEmpty(),
+                placeholder = placeholder,
+                leadingIcon = leadingIcon,
+                trailingIcon = trailingIcon,
+                innerTextField = innerTextField
+            )
+        }
+    )
 }
 
 // =============================================================================
@@ -1365,7 +1606,7 @@ fun CupertinoDetailRow(
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Default.ContentCopy,
+                        painter = painterResource(NexusIcons.ContentCopy),
                         contentDescription = AppStrings.get("copy_desc", lang),
                         tint = LoonInfoText,
                         modifier = Modifier.size(LoonSizes.iconSmall)

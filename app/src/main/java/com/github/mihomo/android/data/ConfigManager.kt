@@ -579,13 +579,41 @@ object ConfigManager {
 
         val (userBody, userNameserverPolicy) = buildUserConfigBody(context, settings, sourceFile, activeProfile)
 
+        val lanPasswordResult = settings.readAllowLanPasswordResult()
+        val effectiveAllowLanSetting: Boolean
+        val effectiveLanPassword: String
+        when (lanPasswordResult.state) {
+            LanPasswordState.PRESENT -> {
+                effectiveAllowLanSetting = settings.allowLan
+                effectiveLanPassword = lanPasswordResult.password
+            }
+            LanPasswordState.DECRYPT_FAILED -> {
+                if (settings.allowLan) {
+                    Log.e(
+                        TAG,
+                        "Failed to decrypt stored LAN proxy password; forcing allow-lan: false (Fail-Closed)"
+                    )
+                    LogRepository.addLog(
+                        "error",
+                        "局域网代理密码解密失败（密钥库不可用或已失效），已强制关闭局域网共享，请重新设置密码"
+                    )
+                }
+                effectiveAllowLanSetting = false
+                effectiveLanPassword = ""
+            }
+            LanPasswordState.UNSET -> {
+                effectiveAllowLanSetting = settings.allowLan
+                effectiveLanPassword = ""
+            }
+        }
+
         val header = buildRuntimeHeader(
             RuntimeHeaderOptions(
                 tunnelMode = settings.tunnelMode,
                 logLevel = settings.logLevel,
                 ipv6Enabled = settings.ipv6Enabled,
-                allowLan = settings.allowLan,
-                lanPassword = settings.allowLanPassword,
+                allowLan = effectiveAllowLanSetting,
+                lanPassword = effectiveLanPassword,
                 dnsIpv6Enabled = settings.dnsIpv6Enabled,
                 fakeIpEnabled = settings.fakeIpEnabled,
                 mixedPort = settings.mixedPort,

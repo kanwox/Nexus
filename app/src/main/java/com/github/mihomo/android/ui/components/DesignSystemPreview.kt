@@ -10,7 +10,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.github.mihomo.android.data.AppFont
 import com.github.mihomo.android.data.ThemeMode
@@ -20,7 +22,8 @@ import com.github.mihomo.android.ui.theme.MihomoTheme
 
 /**
  * Design-system gallery. Keep one preview per visual axis so a reviewer can spot drift in
- * Light/Dark, system/iOS font, language and large-font rendering without launching the app.
+ * Light/Dark, system/iOS font, language, large-font (1.3x / 2.0x) and RTL rendering without
+ * launching the app.
  */
 @Preview(name = "Cells · Light · zh", showBackground = true, widthDp = 360)
 @Composable
@@ -43,7 +46,7 @@ fun CellsDarkEnPreview() {
 }
 
 @Preview(
-    name = "Cells · Large font 1.3x",
+    name = "Cells · Large font 1.3x · ru",
     showBackground = true,
     widthDp = 360,
     fontScale = 1.3f
@@ -52,6 +55,34 @@ fun CellsDarkEnPreview() {
 fun CellsLargeFontPreview() {
     MihomoTheme(themeMode = ThemeMode.LIGHT, appFont = AppFont.SYSTEM) {
         CompositionLocalProvider(LocalAppLanguage provides "ru") {
+            PreviewGallery()
+        }
+    }
+}
+
+@Preview(
+    name = "Cells · Large font 2.0x · ru",
+    showBackground = true,
+    widthDp = 360,
+    fontScale = 2.0f
+)
+@Composable
+fun CellsExtraLargeFontPreview() {
+    MihomoTheme(themeMode = ThemeMode.LIGHT, appFont = AppFont.SYSTEM) {
+        CompositionLocalProvider(LocalAppLanguage provides "ru") {
+            PreviewGallery()
+        }
+    }
+}
+
+@Preview(name = "Cells · RTL · Light", showBackground = true, widthDp = 360)
+@Composable
+fun CellsRtlPreview() {
+    MihomoTheme(themeMode = ThemeMode.LIGHT, appFont = AppFont.SYSTEM) {
+        CompositionLocalProvider(
+            LocalLayoutDirection provides LayoutDirection.Rtl,
+            LocalAppLanguage provides "en"
+        ) {
             PreviewGallery()
         }
     }
@@ -78,12 +109,11 @@ private fun PreviewGallery() {
                 onClick = {}
             )
             CupertinoIndentedDivider()
-            CupertinoCell(
-                title = "Kill switch",
-                subtitle = "Block traffic while the tunnel is down",
-                trailing = {
-                    CupertinoSwitch(checked = true, onCheckedChange = {})
-                }
+            CupertinoSwitchCell(
+                title = "Always-on protection",
+                subtitle = "Keep tunnel status active across reconnects",
+                checked = true,
+                onCheckedChange = {}
             )
             CupertinoIndentedDivider()
             CupertinoCell(

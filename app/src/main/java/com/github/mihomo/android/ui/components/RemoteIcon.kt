@@ -17,17 +17,27 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import com.github.mihomo.android.data.NetworkClients
+import com.github.mihomo.android.data.SsrfBlockedException
+import com.github.mihomo.android.data.requireSecureRemoteUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
-import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resumeWithException
 
 private class BoundedLruCache<K : Any, V : Any>(private val maxEntries: Int) {
     private val map = object : LinkedHashMap<K, V>(maxEntries + 1, 0.75f, true) {
@@ -55,8 +65,9 @@ private class BoundedLruCache<K : Any, V : Any>(private val maxEntries: Int) {
 }
 
 /**
- * Group icons come from subscription-controlled URLs, i.e. untrusted input. The loader caps
- * payload bytes, rejects SVG/text documents fast, downsamples bitmaps before decoding, and
+ * Group icons come from subscription-controlled URLs, i.e. untrusted input. The loader validates
+ * every URL (and redirect/DNS target via [NetworkClients.directClient]) against SSRF rules,
+ * caps payload bytes, rejects SVG/text documents fast, downsamples bitmaps before decoding, and
  * records short-lived negative cache entries so failing URLs do not storm the network on scroll.
  */
 object ImageCache {
@@ -78,11 +89,15 @@ object ImageCache {
     @Volatile
     private var diskCacheDir: File? = null
 
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(15, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
-        .build()
+    internal val httpClient: OkHttpClient by lazy {
+        NetworkClients.directClient(
+            connectTimeoutSec = 10L,
+            readTimeoutSec = 15L,
+            callTimeoutSec = 30L,
+            allowPrivateSupplier = { false },
+            requireHttpsOnly = false
+        )
+    }
 
     fun initDiskCache(cacheDir: File) {
         if (diskCacheDir != null) return
@@ -103,6 +118,15 @@ object ImageCache {
 
     fun getMemory(url: String): ImageBitmap? = memoryCache.get(url)
 
+    internal fun isAllowedIconUrl(url: String): Boolean = try {
+        requireSecureRemoteUrl(url, allowPrivateHosts = false, requireHttpsOnly = false)
+        true
+    } catch (_: SsrfBlockedException) {
+        false
+    } catch (_: IllegalArgumentException) {
+        false
+    }
+
     internal fun isNegativelyCached(url: String, nowMs: Long = System.currentTimeMillis()): Boolean {
         val failedAt = negativeCache.get(url) ?: return false
         if (nowMs - failedAt < NEGATIVE_CACHE_TTL_MS) {
@@ -121,6 +145,7 @@ object ImageCache {
     }
 
     fun get(url: String): ImageBitmap? {
+        if (!isAllowedIconUrl(url)) return null
         memoryCache.get(url)?.let { cached -> return cached }
         val diskFile = getDiskFile(url) ?: return null
         synchronized(diskLock) {
@@ -138,8 +163,16 @@ object ImageCache {
         }
     }
 
-    suspend fun load(url: String, context: Context? = null): ImageBitmap? = withContext(Dispatchers.IO) {
+    suspend fun load(
+        url: String,
+        context: Context? = null,
+        client: OkHttpClient = httpClient
+    ): ImageBitmap? = withContext(Dispatchers.IO) {
         if (url.isBlank()) return@withContext null
+        if (!isAllowedIconUrl(url)) {
+            markFailed(url)
+            return@withContext null
+        }
         if (diskCacheDir == null && context != null) {
             initDiskCache(context.cacheDir)
         }
@@ -147,7 +180,7 @@ object ImageCache {
         if (isNegativelyCached(url)) return@withContext null
 
         try {
-            fetchAndDecodeIcon(url)
+            fetchAndDecodeIcon(url, client)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -156,12 +189,14 @@ object ImageCache {
         }
     }
 
-    private fun fetchAndDecodeIcon(url: String): ImageBitmap? {
+    private suspend fun fetchAndDecodeIcon(url: String, client: OkHttpClient): ImageBitmap? {
+        requireSecureRemoteUrl(url, allowPrivateHosts = false, requireHttpsOnly = false)
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", "Mozilla/5.0")
             .build()
-        httpClient.newCall(req).execute().use { resp ->
+        val call = client.newCall(req)
+        call.awaitResponse().use { resp ->
             if (!resp.isSuccessful) {
                 markFailed(url)
                 return null
@@ -193,6 +228,29 @@ object ImageCache {
         }
     }
 
+    internal suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation {
+            runCatching { cancel() }
+        }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) {
+                    cont.resumeWithException(e)
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) {
+                    cont.resume(response) { _, _, _ ->
+                        runCatching { response.close() }
+                    }
+                } else {
+                    runCatching { response.close() }
+                }
+            }
+        })
+    }
+
     private fun writeDiskAndPrune(url: String, bytes: ByteArray) {
         val diskFile = getDiskFile(url) ?: return
         synchronized(diskLock) {
@@ -220,11 +278,12 @@ object ImageCache {
     }
 
     /** Reads at most [MAX_ICON_BYTES]; returns null for an oversized payload instead of OOMing. */
-    private fun readCapped(input: InputStream): ByteArray? {
+    private suspend fun readCapped(input: InputStream): ByteArray? {
         val out = ByteArrayOutputStream()
         val buffer = ByteArray(16 * 1024)
         var total = 0
         while (true) {
+            currentCoroutineContext().ensureActive()
             val read = input.read(buffer)
             if (read < 0) break
             total += read

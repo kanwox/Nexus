@@ -93,6 +93,15 @@ class MihomoApplication : Application() {
         initNativeCoreAsync()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_UI_HIDDEN && ClashCore.isCoreLoaded) {
+            applicationScope.launch {
+                ClashCore.forceGcSafely()
+            }
+        }
+    }
+
     private fun enableDebugStrictModeIfNeeded() {
         if ((applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) == 0) return
         StrictMode.setThreadPolicy(

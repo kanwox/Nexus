@@ -230,21 +230,25 @@ class ProxiesViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun refreshProxiesOnline() {
+        viewModelScope.launch { refreshProxiesOnlineSuspend() }
+    }
+
+    suspend fun refreshProxiesOnlineSuspend() {
         if (cacheStore.hasActiveTests()) return
         val startScopeEpoch = profileScopeEpoch.get()
         val startScopeId = cacheStore.currentScopeId()
-        viewModelScope.launch {
-            try {
-                val (groups, groupDataMap) = queryOnlineGroups(startScopeId)
-                if (profileScopeEpoch.get() != startScopeEpoch || cacheStore.hasActiveTests() || groups.isEmpty()) {
-                    return@launch
-                }
-                applyOnlineGroupsOnMain(groups, groupDataMap, startScopeEpoch)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Online proxy refresh failed", e)
+        try {
+            val (groups, groupDataMap) = queryOnlineGroups(startScopeId, startScopeEpoch)
+            if (profileScopeEpoch.get() != startScopeEpoch || cacheStore.hasActiveTests() || groups.isEmpty()) {
+                return
             }
+            withContext(Dispatchers.Main.immediate) {
+                applyOnlineGroupsOnMain(groups, groupDataMap, startScopeEpoch)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Online proxy refresh failed", e)
         }
     }
 
@@ -504,7 +508,10 @@ class ProxiesViewModel(app: Application) : AndroidViewModel(app) {
         cacheStore.applyLiveNodeSelection(group, nodeName, existingGroup)
     }
 
-    private suspend fun queryOnlineGroups(startScopeId: String): Pair<List<String>, Map<String, ProxyGroup>> =
+    private suspend fun queryOnlineGroups(
+        startScopeId: String,
+        startScopeEpoch: Long
+    ): Pair<List<String>, Map<String, ProxyGroup>> =
         withContext(Dispatchers.IO) {
             val allGroups = ClashCore.queryGroupNames()
             val groupList = mutableListOf<String>()
@@ -515,8 +522,8 @@ class ProxiesViewModel(app: Application) : AndroidViewModel(app) {
                 if (gData.hidden == true) continue
                 groupList.add(gName)
                 val mergedProxies = gData.proxies.map { proxy ->
-                    val cachedDelay = cacheStore.readDelayInScope(startScopeId, "$gName:${proxy.name}")
-                        ?: cacheStore.readDelayInScope(startScopeId, proxy.name)
+                    val cachedDelay = cacheStore.readDelayInScope(startScopeId, "$gName:${proxy.name}", startScopeEpoch)
+                        ?: cacheStore.readDelayInScope(startScopeId, proxy.name, startScopeEpoch)
                     when {
                         cachedDelay != null -> proxy.copy(delay = cachedDelay)
                         proxy.delay >= 65535 || proxy.delay <= 0 -> proxy.copy(delay = -1)

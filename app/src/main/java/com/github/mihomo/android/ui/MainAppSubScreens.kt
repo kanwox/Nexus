@@ -20,30 +20,44 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.viewModelScope
 import com.github.mihomo.android.core.ClashCore
 import com.github.mihomo.android.data.AppFont
 import com.github.mihomo.android.data.BackupManager
+import com.github.mihomo.android.data.MihomoApi
 import com.github.mihomo.android.data.ThemeMode
 import com.github.mihomo.android.i18n.AppStrings
 import com.github.mihomo.android.service.MihomoVpnService
 import com.github.mihomo.android.service.VpnState
+import com.github.mihomo.android.ui.components.CupertinoButton
+import com.github.mihomo.android.ui.components.CupertinoNavBar
 import com.github.mihomo.android.ui.components.CupertinoToast
 import com.github.mihomo.android.ui.screens.AboutScreen
 import com.github.mihomo.android.ui.screens.AppRoutingScreen
@@ -65,6 +79,9 @@ import com.github.mihomo.android.ui.screens.VpnTunnelUiState
 import com.github.mihomo.android.ui.theme.LocalReduceMotion
 import com.github.mihomo.android.ui.theme.LoonBg
 import com.github.mihomo.android.ui.theme.LoonMotion
+import com.github.mihomo.android.ui.theme.LoonSpacing
+import com.github.mihomo.android.ui.theme.LoonTextSecondary
+import com.github.mihomo.android.ui.theme.LoonTextStyles
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -110,7 +127,6 @@ internal fun MainSubScreenOverlay(
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
 
     val visibleState = remember { MutableTransitionState(state.currentSubScreen != null) }
-    visibleState.targetState = state.currentSubScreen != null
 
     var lastActiveSubScreen by remember { mutableStateOf<SubScreen?>(null) }
     val displayedSubScreen = state.currentSubScreen ?: lastActiveSubScreen
@@ -124,8 +140,11 @@ internal fun MainSubScreenOverlay(
         fallbackSweepWidthPx = backSweepWidthPx,
         reduceMotion = reduceMotion
     )
-    controller.isBodyTransitionSettled = { targetParent ->
-        bodyTransition.currentState == targetParent && !bodyTransition.isRunning
+    SideEffect {
+        visibleState.targetState = state.currentSubScreen != null
+        controller.isBodyTransitionSettled = { targetParent ->
+            bodyTransition.currentState == targetParent && !bodyTransition.isRunning
+        }
     }
 
     LaunchedEffect(state.currentSubScreen) {
@@ -355,6 +374,11 @@ private fun ProfilesAndScriptsDestinations(
                     onNavigateToScripts = { state.openSubScreen(SubScreen.SCRIPTS, parent = SubScreen.PROFILE_OVERRIDE) },
                     onProfileUpdated = { vm.onProfileMetadataUpdated() }
                 )
+            } else {
+                ProfileOverrideEmptyFallback(
+                    lang = state.appLanguage,
+                    onBack = state::navigateBackSubScreen
+                )
             }
         }
         SubScreen.SCRIPTS -> ScriptsScreen(
@@ -416,6 +440,44 @@ private fun NetworkAndTunnelDestinations(
 }
 
 @Composable
+private fun ProfileOverrideEmptyFallback(
+    lang: String,
+    onBack: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(LoonBg)
+            .statusBarsPadding()
+    ) {
+        CupertinoNavBar(
+            title = AppStrings.get("profile_override_title", lang),
+            showBackButton = true,
+            onBack = onBack
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = LoonSpacing.xxl),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = AppStrings.get("profiles_empty_short", lang),
+                color = LoonTextSecondary,
+                style = LoonTextStyles.body(),
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(LoonSpacing.lg))
+            CupertinoButton(
+                text = AppStrings.get("back", lang),
+                onClick = onBack
+            )
+        }
+    }
+}
+
+@Composable
 private fun DnsSettingsDestination(
     state: MainAppState,
     coreActive: Boolean,
@@ -429,9 +491,10 @@ private fun DnsSettingsDestination(
             state.fakeIpEnabled = enabled
             state.settingsManager.fakeIpEnabled = enabled
             if (coreActive) {
-                coroutineScope.reloadCoreWithRollback(
+                state.reloadCoreWithRollback(
+                    scope = coroutineScope,
+                    key = "dns_fake_ip",
                     context = activity,
-                    appLanguage = state.appLanguage,
                     onRollback = {
                         state.fakeIpEnabled = prev
                         state.settingsManager.fakeIpEnabled = prev
@@ -453,9 +516,10 @@ private fun DnsSettingsDestination(
             state.settingsManager.dnsFallbackServers = fallback
             state.settingsManager.blockThirdPartyDns = blockDns
             if (coreActive) {
-                coroutineScope.reloadCoreWithRollback(
+                state.reloadCoreWithRollback(
+                    scope = coroutineScope,
+                    key = "dns_servers",
                     context = activity,
-                    appLanguage = state.appLanguage,
                     onRollback = {
                         state.dnsNameservers = prevNs
                         state.dnsFallbackServers = prevFb
@@ -482,13 +546,31 @@ private fun NetworkShareDestination(
     NetworkShareScreen(
         allowLan = state.allowLan,
         onAllowLanChanged = { enabled ->
+            if (enabled && state.allowLanPassword.trim().isBlank()) {
+                CupertinoToast.show(
+                    AppStrings.get("lan_password_required_error", state.appLanguage),
+                    isDestructive = true
+                )
+                return@NetworkShareScreen
+            }
             val prev = state.allowLan
             state.allowLan = enabled
             state.settingsManager.allowLan = enabled
             if (coreActive) {
-                coroutineScope.reloadCoreWithRollback(
+                state.reloadCoreWithRollback(
+                    scope = coroutineScope,
+                    key = "allow_lan",
                     context = activity,
-                    appLanguage = state.appLanguage,
+                    reloadAction = {
+                        if (!enabled && vpnStatus == VpnState.Status.RUNNING) {
+                            MihomoApi.patchConfigs(mapOf("allow-lan" to false)) ||
+                                ClashCore.reloadActiveConfig(activity)
+                        } else {
+                            // Enabling LAN sharing reloads the active config so the `authentication`
+                            // block is guaranteed to be loaded by the core (Fail-Closed).
+                            ClashCore.reloadActiveConfig(activity)
+                        }
+                    },
                     onRollback = {
                         state.allowLan = prev
                         state.settingsManager.allowLan = prev
@@ -498,25 +580,12 @@ private fun NetworkShareDestination(
         },
         allowLanPassword = state.allowLanPassword,
         onAllowLanPasswordChanged = { pwd ->
-            val prev = state.allowLanPassword
-            state.allowLanPassword = pwd
-            state.lanPasswordLoaded = true
-            coroutineScope.launch(Dispatchers.IO) {
-                state.settingsManager.allowLanPassword = pwd
-                if (coreActive) {
-                    val ok = runCatching { ClashCore.reloadActiveConfig(activity) }.getOrDefault(false)
-                    if (!ok) {
-                        state.settingsManager.allowLanPassword = prev
-                        withContext(Dispatchers.Main) {
-                            state.allowLanPassword = prev
-                            CupertinoToast.show(
-                                AppStrings.get("core_reload_failed", state.appLanguage),
-                                isDestructive = true
-                            )
-                        }
-                    }
-                }
-            }
+            state.saveLanPasswordWithRollback(
+                scope = coroutineScope,
+                newPassword = pwd,
+                coreActive = coreActive,
+                context = activity
+            )
         },
         mixedPort = state.mixedPort,
         vpnStatus = vpnStatus,
@@ -565,9 +634,18 @@ private fun VpnTunnelDestination(
                 state.mixedPort = port
                 state.settingsManager.mixedPort = port
                 if (coreActive) {
-                    coroutineScope.reloadCoreWithRollback(
+                    state.reloadCoreWithRollback(
+                        scope = coroutineScope,
+                        key = "mixed_port",
                         context = activity,
-                        appLanguage = state.appLanguage,
+                        reloadAction = {
+                            if (vpnStatus == VpnState.Status.RUNNING) {
+                                MihomoApi.patchConfigs(mapOf("mixed-port" to port)) ||
+                                    ClashCore.reloadActiveConfig(activity)
+                            } else {
+                                ClashCore.reloadActiveConfig(activity)
+                            }
+                        },
                         onRollback = {
                             state.mixedPort = prevPort
                             state.settingsManager.mixedPort = prevPort
@@ -576,12 +654,31 @@ private fun VpnTunnelDestination(
                 }
             },
             onIpv6EnabledChanged = { enabled ->
+                val prevIpv6 = state.ipv6Enabled
                 state.ipv6Enabled = enabled
                 state.settingsManager.ipv6Enabled = enabled
-                restartVpnIfRunning()
+                if (vpnStatus == VpnState.Status.RUNNING) {
+                    coroutineScope.launch(Dispatchers.IO) {
+                        MihomoApi.patchConfigs(mapOf("ipv6" to enabled))
+                        withContext(Dispatchers.Main) {
+                            MihomoVpnService.restart(activity)
+                        }
+                    }
+                } else if (coreActive) {
+                    state.reloadCoreWithRollback(
+                        scope = coroutineScope,
+                        key = "ipv6_enabled",
+                        context = activity,
+                        onRollback = {
+                            state.ipv6Enabled = prevIpv6
+                            state.settingsManager.ipv6Enabled = prevIpv6
+                        }
+                    )
+                }
             },
             onKillSwitchChanged = { enabled ->
                 state.killSwitchEnabled = enabled
+                @Suppress("DEPRECATION")
                 state.settingsManager.killSwitchEnabled = enabled
                 restartVpnIfRunning()
             },
@@ -605,15 +702,16 @@ private fun VpnTunnelDestination(
 
 private fun handleBackupImportUri(
     uri: android.net.Uri,
-    coroutineScope: CoroutineScope,
     activity: Context,
     coreActive: Boolean,
     state: MainAppState,
     vm: ProxiesViewModel
 ) {
-    coroutineScope.launch(Dispatchers.IO) {
+    val appContext = activity.applicationContext
+    val ioScope = vm.viewModelScope
+    ioScope.launch(Dispatchers.IO) {
         val head = try {
-            activity.contentResolver.openInputStream(uri)?.use { input ->
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
                 val buffer = ByteArray(32)
                 val read = input.read(buffer)
                 if (read <= 0) null else buffer.copyOf(read)
@@ -632,8 +730,8 @@ private fun handleBackupImportUri(
                 state.backupDialogs.showImportPasswordDialog = true
             } else {
                 importBackupAsync(
-                    scope = coroutineScope,
-                    context = activity,
+                    scope = ioScope,
+                    context = appContext,
                     request = BackupImportRequest(
                         uri = uri,
                         password = null,
@@ -679,6 +777,7 @@ private fun DiagnosticsAndGeneralDestinations(
             onAppLanguageChanged = { code ->
                 state.appLanguage = code
                 state.settingsManager.appLanguage = code
+                syncAppLocaleWithSystem(env.activity, code)
             }
         )
         SubScreen.CORE -> CoreScreen(onBack = state::navigateBackSubScreen)
@@ -689,7 +788,7 @@ private fun DiagnosticsAndGeneralDestinations(
                 state.backupDialogs.showPasswordDialog = true
             },
             onImportBackup = { uri ->
-                handleBackupImportUri(uri, env.coroutineScope, env.activity, env.coreActive, state, vm)
+                handleBackupImportUri(uri, env.activity, env.coreActive, state, vm)
             },
             onBack = state::navigateBackSubScreen,
             onCoreReset = { vm.onCoreReset() }

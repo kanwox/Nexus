@@ -213,8 +213,8 @@ private fun SystemBarsAppearanceEffect(isDark: Boolean) {
                 SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
             } else {
                 SystemBarStyle.light(
-                    android.graphics.Color.TRANSPARENT,
-                    android.graphics.Color.TRANSPARENT
+                    scrim = android.graphics.Color.TRANSPARENT,
+                    darkScrim = android.graphics.Color.argb(0x80, 0x1b, 0x1b, 0x1b)
                 )
             }
             activity.enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)

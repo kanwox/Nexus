@@ -1,5 +1,8 @@
 package com.github.mihomo.android.data
 
+import androidx.compose.runtime.Immutable
+
+@Immutable
 data class DnsRecord(
     val id: Long,
     val domain: String,

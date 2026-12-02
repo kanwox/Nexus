@@ -69,7 +69,6 @@ import com.github.mihomo.android.ui.screens.SettingsScreen
 import com.github.mihomo.android.ui.theme.LocalReduceMotion
 import com.github.mihomo.android.ui.theme.LoonBg
 import com.github.mihomo.android.ui.theme.LoonMotion
-import com.github.mihomo.android.ui.theme.LoonResponsiveContent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -125,7 +124,8 @@ fun MainAppScreen(
 
     val vpnTraffic = MihomoVpnService.vpnState.collectAsStateWithLifecycle()
     val vpnStatus by remember { derivedStateOf { vpnTraffic.value.status } }
-    val coreActive = vpnStatus == VpnState.Status.RUNNING || ClashCore.isCoreLoaded
+    val isCoreLoaded by ClashCore.isCoreLoadedFlow.collectAsStateWithLifecycle()
+    val coreActive = vpnStatus == VpnState.Status.RUNNING || isCoreLoaded
     val pagerState = rememberPagerState(initialPage = state.currentTab, pageCount = { 3 })
 
     MainAppEffects(activity, vm, state, scrollStates, pagerState, vpnStatus)
@@ -174,7 +174,7 @@ fun MainAppScreen(
             )
             CupertinoToastHost()
         }
-        MainAppBackupDialogs(state, vm, coreActive, activity, coroutineScope)
+        MainAppBackupDialogs(state, vm, coreActive, activity)
     }
 }
 
@@ -221,8 +221,8 @@ private fun MainAppEffects(
 
     LaunchedEffect(vpnStatus) {
         if (vpnStatus == VpnState.Status.RUNNING) {
+            vm.refreshProxiesOnlineSuspend()
             vm.triggerAutoSpeedTest()
-            vm.refreshProxiesOnline()
         }
     }
 
@@ -287,37 +287,35 @@ private fun MainTabsPager(
         beyondViewportPageCount = 0,
         modifier = obscuredModifier
     ) { page ->
-        LoonResponsiveContent(maxWidth = 680.dp) {
-            when (page) {
-                0 -> DashboardTabContent(
-                    env = env,
-                    scrollStates = scrollStates,
-                    vpnTraffic = vpnTraffic,
-                    onToggleVpn = onToggleVpn
-                )
-                1 -> ProxiesTabContent(
-                    state = state,
-                    scrollStates = scrollStates,
-                    vm = env.vm,
-                    vpnStatus = env.vpnStatus
-                )
-                2 -> SettingsScreen(
-                    scrollState = scrollStates.settingsScrollState,
-                    tunStack = state.tunStack,
-                    fakeIpEnabled = state.fakeIpEnabled,
-                    themeMode = currentThemeMode,
-                    onNavigateToScripts = { state.openSubScreen(SubScreen.SCRIPTS) },
-                    onNavigateToProfiles = { state.openSubScreen(SubScreen.PROFILES) },
-                    onNavigateToAppRouting = { state.openSubScreen(SubScreen.APP_ROUTING) },
-                    onNavigateToLogs = { state.openSubScreen(SubScreen.LOGS) },
-                    onNavigateToAppearance = { state.openSubScreen(SubScreen.APPEARANCE) },
-                    onNavigateToDnsSettings = { state.openSubScreen(SubScreen.DNS_SETTINGS) },
-                    onNavigateToCore = { state.openSubScreen(SubScreen.CORE) },
-                    onNavigateToVpnTunnel = { state.openSubScreen(SubScreen.VPN_TUNNEL) },
-                    onNavigateToNetworkShare = { state.openSubScreen(SubScreen.NETWORK_SHARE) },
-                    onNavigateToAbout = { state.openSubScreen(SubScreen.ABOUT) }
-                )
-            }
+        when (page) {
+            0 -> DashboardTabContent(
+                env = env,
+                scrollStates = scrollStates,
+                vpnTraffic = vpnTraffic,
+                onToggleVpn = onToggleVpn
+            )
+            1 -> ProxiesTabContent(
+                state = state,
+                scrollStates = scrollStates,
+                vm = env.vm,
+                vpnStatus = env.vpnStatus
+            )
+            2 -> SettingsScreen(
+                scrollState = scrollStates.settingsScrollState,
+                tunStack = state.tunStack,
+                fakeIpEnabled = state.fakeIpEnabled,
+                themeMode = currentThemeMode,
+                onNavigateToScripts = { state.openSubScreen(SubScreen.SCRIPTS) },
+                onNavigateToProfiles = { state.openSubScreen(SubScreen.PROFILES) },
+                onNavigateToAppRouting = { state.openSubScreen(SubScreen.APP_ROUTING) },
+                onNavigateToLogs = { state.openSubScreen(SubScreen.LOGS) },
+                onNavigateToAppearance = { state.openSubScreen(SubScreen.APPEARANCE) },
+                onNavigateToDnsSettings = { state.openSubScreen(SubScreen.DNS_SETTINGS) },
+                onNavigateToCore = { state.openSubScreen(SubScreen.CORE) },
+                onNavigateToVpnTunnel = { state.openSubScreen(SubScreen.VPN_TUNNEL) },
+                onNavigateToNetworkShare = { state.openSubScreen(SubScreen.NETWORK_SHARE) },
+                onNavigateToAbout = { state.openSubScreen(SubScreen.ABOUT) }
+            )
         }
     }
 }
@@ -335,9 +333,10 @@ private fun updateTunnelModeWithRollback(
     state.tunnelMode = newMode
     state.settingsManager.tunnelMode = newMode.value
     if (vpnStatus != VpnState.Status.RUNNING && !coreActive) return
-    coroutineScope.reloadCoreWithRollback(
+    state.reloadCoreWithRollback(
+        scope = coroutineScope,
+        key = "tunnel_mode",
         context = activity,
-        appLanguage = state.appLanguage,
         reloadAction = {
             if (vpnStatus == VpnState.Status.RUNNING) {
                 MihomoApi.patchMode(newMode.value) || ClashCore.reloadActiveConfig(activity)

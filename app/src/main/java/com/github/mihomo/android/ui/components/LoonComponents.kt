@@ -1,5 +1,6 @@
 package com.github.mihomo.android.ui.components
 
+import androidx.annotation.DrawableRes
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.Canvas
@@ -12,24 +13,31 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import com.github.mihomo.android.ui.theme.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.nestedscroll.nestedScrollModifierNode
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.node.CompositionLocalConsumerModifierNode
+import androidx.compose.ui.node.DelegatingNode
+import androidx.compose.ui.node.LayoutModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.currentValueOf
+import androidx.compose.ui.platform.InspectorInfo
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Velocity
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -40,7 +48,6 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -327,7 +334,7 @@ private fun ShortcutCardTrailingHandle(isEditing: Boolean) {
         }
     } else {
         Icon(
-            imageVector = Icons.Default.ChevronRight,
+            painter = painterResource(NexusIcons.ChevronRight),
             contentDescription = null,
             tint = LoonTextSecondary,
             modifier = Modifier.size(20.dp)
@@ -747,14 +754,14 @@ fun LoonFloatingBottomBar(
     ) {
         Row(
             modifier = Modifier
-                .padding(horizontal = 20.dp, vertical = 7.dp)
+                .padding(horizontal = 16.dp, vertical = 7.dp)
                 .selectableGroup(),
-            horizontalArrangement = Arrangement.spacedBy(24.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             val lang = LocalAppLanguage.current
             BottomNavItem(
-                icon = Icons.Default.Speed,
+                iconRes = NexusIcons.Speed,
                 label = AppStrings.get("nav_dashboard", lang),
                 isSelected = selectedTab == 0,
                 onClick = { onTabSelected(0) }
@@ -768,7 +775,7 @@ fun LoonFloatingBottomBar(
                 onClick = { onTabSelected(1) }
             )
             BottomNavItem(
-                icon = Icons.Outlined.Settings,
+                iconRes = NexusIcons.SettingsOutlined,
                 label = AppStrings.get("nav_settings", lang),
                 isSelected = selectedTab == 2,
                 onClick = { onTabSelected(2) }
@@ -830,7 +837,7 @@ fun StandardCubeIcon(
 
 @Composable
 private fun BottomNavItem(
-    icon: ImageVector? = null,
+    @DrawableRes iconRes: Int? = null,
     customIcon: (@Composable (Color) -> Unit)? = null,
     label: String,
     isSelected: Boolean,
@@ -847,7 +854,7 @@ private fun BottomNavItem(
 
     Column(
         modifier = Modifier
-            .widthIn(min = 56.dp, max = 96.dp)
+            .widthIn(min = 56.dp)
             .sizeIn(minWidth = LoonSizes.touchTargetMin, minHeight = LoonSizes.touchTargetMin)
             .iosFocusRing(RoundedCornerShape(LoonRadii.control))
             .selectable(
@@ -865,9 +872,9 @@ private fun BottomNavItem(
     ) {
         if (customIcon != null) {
             customIcon(tint)
-        } else if (icon != null) {
+        } else if (iconRes != null) {
             Icon(
-                imageVector = icon,
+                painter = painterResource(iconRes),
                 contentDescription = null,
                 tint = tint,
                 modifier = Modifier.size(22.dp)
@@ -1002,17 +1009,139 @@ private class BounceOverscrollConnection(
     }
 }
 
-// iOS-style Rubber-Band Bounce Overscroll
+// iOS-style Rubber-Band Bounce Overscroll backed by Modifier.Node (zero composed overhead)
 fun Modifier.bounceOverscroll(
     allowTop: Boolean = true,
     allowBottom: Boolean = true
-): Modifier = composed {
-    if (LocalReduceMotion.current) return@composed this
-    val (connection, offsetState) = rememberBounceOverscrollConnection(allowTop, allowBottom)
-    this
-        .clipToBounds()
-        .nestedScroll(connection)
-        .graphicsLayer {
-            translationY = offsetState.value
+): Modifier = this.then(BounceOverscrollElement(allowTop = allowTop, allowBottom = allowBottom))
+
+private data class BounceOverscrollElement(
+    val allowTop: Boolean,
+    val allowBottom: Boolean
+) : ModifierNodeElement<BounceOverscrollNode>() {
+    override fun create(): BounceOverscrollNode = BounceOverscrollNode(allowTop, allowBottom)
+
+    override fun update(node: BounceOverscrollNode) {
+        node.allowTop = allowTop
+        node.allowBottom = allowBottom
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "bounceOverscroll"
+        properties["allowTop"] = allowTop
+        properties["allowBottom"] = allowBottom
+    }
+}
+
+private class BounceOverscrollNode(
+    var allowTop: Boolean,
+    var allowBottom: Boolean
+) : DelegatingNode(), LayoutModifierNode, CompositionLocalConsumerModifierNode {
+    private var overscrollOffsetPx by mutableFloatStateOf(0f)
+    private var springJob: Job? = null
+
+    private val connection = object : NestedScrollConnection {
+        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+            if (!isAttached || currentValueOf(LocalReduceMotion)) {
+                if (overscrollOffsetPx != 0f) overscrollOffsetPx = 0f
+                return Offset.Zero
+            }
+            val current = overscrollOffsetPx
+            if (current == 0f) return Offset.Zero
+            return if (current > 0f && available.y < 0f) {
+                springJob?.cancel()
+                val consumed = available.y.coerceAtLeast(-current)
+                overscrollOffsetPx = current + consumed
+                Offset(0f, consumed)
+            } else if (current < 0f && available.y > 0f) {
+                springJob?.cancel()
+                val consumed = available.y.coerceAtMost(-current)
+                overscrollOffsetPx = current + consumed
+                Offset(0f, consumed)
+            } else {
+                Offset.Zero
+            }
         }
+
+        override fun onPostScroll(
+            consumed: Offset,
+            available: Offset,
+            source: NestedScrollSource
+        ): Offset {
+            if (!isAttached || currentValueOf(LocalReduceMotion)) return Offset.Zero
+            if (source == NestedScrollSource.UserInput && available.y != 0f) {
+                val blocked = if (available.y > 0f) !allowTop else !allowBottom
+                if (blocked) return Offset.Zero
+                springJob?.cancel()
+                val density = currentValueOf(LocalDensity)
+                val maxPullPx = with(density) { 110.dp.toPx() }.coerceAtLeast(1f)
+                val dampingZonePx = with(density) { 250.dp.toPx() }.coerceAtLeast(1f)
+                val current = overscrollOffsetPx
+                val resistance = (1f - (kotlin.math.abs(current) / dampingZonePx).coerceIn(0f, 0.85f)) * 0.42f
+                val delta = available.y * resistance
+                overscrollOffsetPx = (current + delta).coerceIn(-maxPullPx, maxPullPx)
+                return Offset(0f, available.y)
+            }
+            return Offset.Zero
+        }
+
+        override suspend fun onPreFling(available: Velocity): Velocity {
+            if (overscrollOffsetPx != 0f) {
+                animateBackToZero()
+            }
+            return Velocity.Zero
+        }
+
+        override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+            if (overscrollOffsetPx != 0f) {
+                animateBackToZero()
+            }
+            return Velocity.Zero
+        }
+    }
+
+    init {
+        delegate(nestedScrollModifierNode(connection = connection, dispatcher = null))
+    }
+
+    private fun animateBackToZero() {
+        val startValue = overscrollOffsetPx
+        if (startValue == 0f) return
+        springJob?.cancel()
+        if (!isAttached || currentValueOf(LocalReduceMotion)) {
+            overscrollOffsetPx = 0f
+            return
+        }
+        springJob = coroutineScope.launch {
+            animate(
+                initialValue = startValue,
+                targetValue = 0f,
+                animationSpec = spring(
+                    dampingRatio = LoonMotion.accordionDampingRatio,
+                    stiffness = LoonMotion.accordionStiffness
+                )
+            ) { value, _ ->
+                overscrollOffsetPx = value
+            }
+        }
+    }
+
+    override fun onDetach() {
+        springJob?.cancel()
+        springJob = null
+        overscrollOffsetPx = 0f
+    }
+
+    override fun MeasureScope.measure(
+        measurable: Measurable,
+        constraints: Constraints
+    ): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        return layout(placeable.width, placeable.height) {
+            placeable.placeWithLayer(0, 0) {
+                clip = true
+                translationY = overscrollOffsetPx
+            }
+        }
+    }
 }

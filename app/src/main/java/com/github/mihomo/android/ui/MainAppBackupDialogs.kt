@@ -6,17 +6,18 @@ import android.content.Context
 import android.net.Uri
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.viewModelScope
 import com.github.mihomo.android.core.ClashCore
 import com.github.mihomo.android.data.BackupManager
 import com.github.mihomo.android.i18n.AppStrings
 import com.github.mihomo.android.i18n.LocalAppLanguage
 import com.github.mihomo.android.ui.components.CupertinoAlertDialog
-import com.github.mihomo.android.ui.components.CupertinoTextField
+import com.github.mihomo.android.ui.components.CupertinoSecureTextField
 import com.github.mihomo.android.ui.components.CupertinoToast
 import com.github.mihomo.android.ui.theme.LoonSpacing
 import com.github.mihomo.android.ui.theme.LoonTextSecondary
@@ -39,16 +40,17 @@ internal fun MainAppBackupDialogs(
     state: MainAppState,
     vm: ProxiesViewModel,
     coreActive: Boolean,
-    activity: Context,
-    coroutineScope: CoroutineScope
+    activity: Context
 ) {
     val lang = LocalAppLanguage.current
     val dialogs = state.backupDialogs
+    val appContext = activity.applicationContext
+    val persistentScope = vm.viewModelScope
 
     fun launchExport(uri: Uri, password: String?) {
         exportBackupAsync(
-            scope = coroutineScope,
-            context = activity,
+            scope = persistentScope,
+            context = appContext,
             uri = uri,
             password = password,
             lang = lang
@@ -57,8 +59,8 @@ internal fun MainAppBackupDialogs(
 
     fun launchImport(uri: Uri, password: String?) {
         importBackupAsync(
-            scope = coroutineScope,
-            context = activity,
+            scope = persistentScope,
+            context = appContext,
             request = BackupImportRequest(
                 uri = uri,
                 password = password,
@@ -94,14 +96,21 @@ internal fun MainAppBackupDialogs(
         )
     }
 
-    if (dialogs.importFailures.isNotEmpty()) {
+    val combinedNotices = (dialogs.securityNotices + dialogs.importFailures).distinct()
+    if (combinedNotices.isNotEmpty()) {
         CupertinoAlertDialog(
             title = AppStrings.get("settings_backup_import", lang),
-            message = dialogs.importFailures.joinToString("\n• ", prefix = "• "),
+            message = combinedNotices.joinToString("\n• ", prefix = "• "),
             confirmText = AppStrings.get("dialog_ok", lang),
             dismissText = null,
-            onConfirm = { dialogs.importFailures = emptyList() },
-            onDismissRequest = { dialogs.importFailures = emptyList() }
+            onConfirm = {
+                dialogs.importFailures = emptyList()
+                dialogs.securityNotices = emptyList()
+            },
+            onDismissRequest = {
+                dialogs.importFailures = emptyList()
+                dialogs.securityNotices = emptyList()
+            }
         )
     }
 }
@@ -112,6 +121,8 @@ private fun BackupExportPasswordDialog(
     lang: String,
     onExportEncrypted: (Uri, String) -> Unit
 ) {
+    val passwordState = rememberTextFieldState(initialText = dialogs.password)
+
     CupertinoAlertDialog(
         title = AppStrings.get("backup_password_title", lang),
         message = AppStrings.get("backup_password_warning", lang),
@@ -122,7 +133,7 @@ private fun BackupExportPasswordDialog(
             val uri = dialogs.pendingExportUri
             dialogs.pendingExportUri = null
             if (uri == null) return@CupertinoAlertDialog
-            val password = dialogs.password
+            val password = passwordState.text.toString()
             dialogs.password = ""
             if (password.isBlank()) {
                 dialogs.showPlainConfirmDialog = true
@@ -149,11 +160,9 @@ private fun BackupExportPasswordDialog(
             style = LoonTextStyles.subtitle()
         )
         Spacer(modifier = Modifier.height(LoonSpacing.sm))
-        CupertinoTextField(
-            value = dialogs.password,
-            onValueChange = { value -> dialogs.password = value },
-            placeholder = AppStrings.get("backup_password_hint", lang),
-            visualTransformation = PasswordVisualTransformation()
+        CupertinoSecureTextField(
+            state = passwordState,
+            placeholder = AppStrings.get("backup_password_hint", lang)
         )
     }
 }
@@ -193,6 +202,8 @@ private fun BackupImportPasswordDialog(
     lang: String,
     onImportEncrypted: (Uri, String) -> Unit
 ) {
+    val passwordState = rememberTextFieldState(initialText = dialogs.password)
+
     CupertinoAlertDialog(
         title = AppStrings.get("backup_password_import_title", lang),
         message = AppStrings.get("backup_password_import_hint", lang),
@@ -202,7 +213,7 @@ private fun BackupImportPasswordDialog(
             dialogs.showImportPasswordDialog = false
             val uri = dialogs.pendingImportUri
             dialogs.pendingImportUri = null
-            val password = dialogs.password
+            val password = passwordState.text.toString()
             dialogs.password = ""
             if (uri != null) onImportEncrypted(uri, password)
         },
@@ -218,11 +229,9 @@ private fun BackupImportPasswordDialog(
         }
     ) {
         Spacer(modifier = Modifier.height(10.dp))
-        CupertinoTextField(
-            value = dialogs.password,
-            onValueChange = { value -> dialogs.password = value },
-            placeholder = AppStrings.get("backup_password_import_hint", lang),
-            visualTransformation = PasswordVisualTransformation()
+        CupertinoSecureTextField(
+            state = passwordState,
+            placeholder = AppStrings.get("backup_password_import_hint", lang)
         )
     }
 }
@@ -286,6 +295,9 @@ internal fun importBackupAsync(
                         ClashCore.reloadActiveConfig(context)
                         vm.refreshProxiesOnline()
                     }
+                }
+                if (importRes.securityNotices.isNotEmpty()) {
+                    state.backupDialogs.securityNotices = importRes.securityNotices
                 }
                 if (importRes.failures.isNotEmpty()) {
                     state.backupDialogs.importFailures = importRes.failures

@@ -1,9 +1,12 @@
 package com.github.mihomo.android.data
 
+import androidx.compose.runtime.Immutable
+
 /**
  * Model representing a network connection / request record.
  * Designed with pure iOS/Loon linear metadata structure.
  */
+@Immutable
 data class RequestRecord(
     val id: Long,
     /** Stable id from the core's /connections API; null for legacy log-parsed records. */

@@ -84,9 +84,27 @@ internal class ProxiesRuntimeCacheStore(
         if (version != null) schedulePublishRuntimeState(version)
     }
 
+    private fun isScopeActiveLocked(scopeId: String, expectedScopeEpoch: Long): Boolean =
+        activeScopeId == scopeId && currentScopeEpoch() == expectedScopeEpoch
+
     fun addTestingKey(key: String) {
         val version = synchronized(runtimeLock) {
             if (!testingNodesStore.add(key)) return@synchronized null
+            unscheduledStateDirty = false
+            runtimePublishVersion.incrementAndGet()
+        }
+        if (version != null) schedulePublishRuntimeState(version)
+    }
+
+    fun addTestingKeyInScope(
+        scopeId: String,
+        key: String,
+        expectedScopeEpoch: Long = currentScopeEpoch()
+    ) {
+        val version = synchronized(runtimeLock) {
+            if (!isScopeActiveLocked(scopeId, expectedScopeEpoch) || !testingNodesStore.add(key)) {
+                return@synchronized null
+            }
             unscheduledStateDirty = false
             runtimePublishVersion.incrementAndGet()
         }
@@ -107,6 +125,25 @@ internal class ProxiesRuntimeCacheStore(
         if (version != null) schedulePublishRuntimeState(version)
     }
 
+    fun addTestingKeysInScope(
+        scopeId: String,
+        keys: Collection<String>,
+        expectedScopeEpoch: Long = currentScopeEpoch()
+    ) {
+        if (keys.isEmpty()) return
+        val version = synchronized(runtimeLock) {
+            if (!isScopeActiveLocked(scopeId, expectedScopeEpoch)) return@synchronized null
+            var changed = false
+            for (key in keys) {
+                if (testingNodesStore.add(key)) changed = true
+            }
+            if (!changed) return@synchronized null
+            unscheduledStateDirty = false
+            runtimePublishVersion.incrementAndGet()
+        }
+        if (version != null) schedulePublishRuntimeState(version)
+    }
+
     fun removeTestingKey(key: String) {
         val version = synchronized(runtimeLock) {
             if (!testingNodesStore.remove(key)) return@synchronized null
@@ -116,9 +153,15 @@ internal class ProxiesRuntimeCacheStore(
         if (version != null) schedulePublishRuntimeState(version)
     }
 
-    fun removeTestingKeyInScope(scopeId: String, key: String) {
+    fun removeTestingKeyInScope(
+        scopeId: String,
+        key: String,
+        expectedScopeEpoch: Long = currentScopeEpoch()
+    ) {
         val version = synchronized(runtimeLock) {
-            if (activeScopeId != scopeId || !testingNodesStore.remove(key)) return@synchronized null
+            if (!isScopeActiveLocked(scopeId, expectedScopeEpoch) || !testingNodesStore.remove(key)) {
+                return@synchronized null
+            }
             unscheduledStateDirty = false
             runtimePublishVersion.incrementAndGet()
         }
@@ -137,39 +180,62 @@ internal class ProxiesRuntimeCacheStore(
         if (version != null) schedulePublishRuntimeState(version)
     }
 
-    fun recordDelayInScope(scopeId: String, key: String, delay: Int) {
+    fun recordDelayInScope(
+        scopeId: String,
+        key: String,
+        delay: Int,
+        expectedScopeEpoch: Long = currentScopeEpoch()
+    ) {
         synchronized(runtimeLock) {
-            if (activeScopeId != scopeId) return
+            if (!isScopeActiveLocked(scopeId, expectedScopeEpoch)) return
             delayCacheStore["p:$scopeId|$key"] = SpeedTestState.fromNativeDelay(delay)
             unscheduledStateDirty = true
         }
     }
 
-    fun recordProbeInScope(scopeId: String, key: String, delay: Int) {
+    fun recordProbeInScope(
+        scopeId: String,
+        key: String,
+        delay: Int,
+        expectedScopeEpoch: Long = currentScopeEpoch()
+    ) {
         synchronized(runtimeLock) {
-            if (activeScopeId != scopeId) return
+            if (!isScopeActiveLocked(scopeId, expectedScopeEpoch)) return
             delayCacheStore["p:$scopeId|$key"] = probeStateFromDelay(delay)
             unscheduledStateDirty = true
         }
     }
 
-    fun completeProbeInScope(scopeId: String, groupName: String, nodeName: String, delay: Int) {
-        commitProbeStateLocked(scopeId, groupName, nodeName, probeStateFromDelay(delay))
+    fun completeProbeInScope(
+        scopeId: String,
+        groupName: String,
+        nodeName: String,
+        delay: Int,
+        expectedScopeEpoch: Long = currentScopeEpoch()
+    ) {
+        commitProbeStateLocked(scopeId, expectedScopeEpoch, groupName, nodeName, probeStateFromDelay(delay))
     }
 
-    fun failProbeInScope(scopeId: String, groupName: String, nodeName: String, reason: String? = null) {
-        commitProbeStateLocked(scopeId, groupName, nodeName, SpeedTestState.Failed(reason))
+    fun failProbeInScope(
+        scopeId: String,
+        groupName: String,
+        nodeName: String,
+        reason: String? = null,
+        expectedScopeEpoch: Long = currentScopeEpoch()
+    ) {
+        commitProbeStateLocked(scopeId, expectedScopeEpoch, groupName, nodeName, SpeedTestState.Failed(reason))
     }
 
     fun completeGroupInScope(
         scopeId: String,
         groupName: String,
         groupDelay: Int,
-        nodeNames: List<String>
+        nodeNames: List<String>,
+        expectedScopeEpoch: Long = currentScopeEpoch()
     ) {
         val groupKey = "group:$groupName"
         val version = synchronized(runtimeLock) {
-            if (activeScopeId != scopeId) return@synchronized null
+            if (!isScopeActiveLocked(scopeId, expectedScopeEpoch)) return@synchronized null
             delayCacheStore["p:$scopeId|$groupName"] = probeStateFromDelay(groupDelay)
             for (nodeName in nodeNames) {
                 val scopedKey = "$groupName:$nodeName"
@@ -185,11 +251,16 @@ internal class ProxiesRuntimeCacheStore(
         if (version != null) schedulePublishRuntimeState(version)
     }
 
-    fun failGroupInScope(scopeId: String, groupName: String, reason: String? = null) {
+    fun failGroupInScope(
+        scopeId: String,
+        groupName: String,
+        reason: String? = null,
+        expectedScopeEpoch: Long = currentScopeEpoch()
+    ) {
         val groupKey = "group:$groupName"
         val groupPrefix = "$groupName:"
         val version = synchronized(runtimeLock) {
-            if (activeScopeId != scopeId) return@synchronized null
+            if (!isScopeActiveLocked(scopeId, expectedScopeEpoch)) return@synchronized null
             val failedState = SpeedTestState.Failed(reason)
             val pendingKeys = testingNodesStore.filter { key -> key.startsWith(groupPrefix) }
             for (scopedKey in pendingKeys) {
@@ -205,11 +276,16 @@ internal class ProxiesRuntimeCacheStore(
         if (version != null) schedulePublishRuntimeState(version)
     }
 
-    fun finishGroupTestingInScope(scopeId: String, groupName: String, nodeNames: List<String>) {
+    fun finishGroupTestingInScope(
+        scopeId: String,
+        groupName: String,
+        nodeNames: List<String>,
+        expectedScopeEpoch: Long = currentScopeEpoch()
+    ) {
         val groupKey = "group:$groupName"
         val groupPrefix = "$groupName:"
         val version = synchronized(runtimeLock) {
-            if (activeScopeId != scopeId) return@synchronized null
+            if (!isScopeActiveLocked(scopeId, expectedScopeEpoch)) return@synchronized null
             var changed = testingNodesStore.remove(groupKey)
             for (nodeName in nodeNames) {
                 if (testingNodesStore.remove("$groupName:$nodeName")) changed = true
@@ -225,9 +301,13 @@ internal class ProxiesRuntimeCacheStore(
         if (version != null) schedulePublishRuntimeState(version)
     }
 
-    fun readDelayInScope(scopeId: String, key: String): Int? =
+    fun readDelayInScope(
+        scopeId: String,
+        key: String,
+        expectedScopeEpoch: Long = currentScopeEpoch()
+    ): Int? =
         synchronized(runtimeLock) {
-            if (activeScopeId != scopeId) return@synchronized null
+            if (!isScopeActiveLocked(scopeId, expectedScopeEpoch)) return@synchronized null
             (delayCacheStore["p:$scopeId|$key"] as? SpeedTestState.Success)?.delayMs
         }
 
@@ -309,13 +389,14 @@ internal class ProxiesRuntimeCacheStore(
 
     private fun commitProbeStateLocked(
         scopeId: String,
+        expectedScopeEpoch: Long,
         groupName: String,
         nodeName: String,
         state: SpeedTestState
     ) {
         val scopedKey = if (groupName.isNotBlank()) "$groupName:$nodeName" else nodeName
         val version = synchronized(runtimeLock) {
-            if (activeScopeId != scopeId) return@synchronized null
+            if (!isScopeActiveLocked(scopeId, expectedScopeEpoch)) return@synchronized null
             var changed = delayCacheStore.put("p:$scopeId|$nodeName", state) != state
             if (groupName.isNotBlank()) {
                 if (delayCacheStore.put("p:$scopeId|$scopedKey", state) != state) changed = true

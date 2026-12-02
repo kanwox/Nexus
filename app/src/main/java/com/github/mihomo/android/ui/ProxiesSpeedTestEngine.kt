@@ -8,11 +8,13 @@ import com.github.kr328.clash.core.model.ProxyGroup
 import com.github.mihomo.android.core.ClashCore
 import com.github.mihomo.android.data.ParsedProfile
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -26,6 +28,12 @@ import java.util.concurrent.ConcurrentHashMap
 private const val ENGINE_TAG = "ProxiesSpeedTestEngine"
 private const val AUTO_TEST_COOLDOWN_MS = 120_000L
 private const val VALID_DELAY_MAX = 65534
+private const val SINGLE_NODE_MAX_CONCURRENCY = 6
+
+private data class SpeedTestRunScope(
+    val id: String,
+    val epoch: Long
+)
 
 internal interface SpeedTestHost {
     fun appContext(): Application
@@ -35,18 +43,30 @@ internal interface SpeedTestHost {
     fun parsedProfileSnapshot(): ParsedProfile
     fun readLiveGroup(groupName: String): ProxyGroup?
     fun fallbackGroupData(groupName: String): ProxyGroup?
-    fun readDelayForScope(scopeId: String, key: String): Int?
-    fun recordDelayForScope(scopeId: String, key: String, delay: Int)
-    fun recordProbeResultForScope(scopeId: String, key: String, delay: Int)
-    fun completeProbeForScope(scopeId: String, groupName: String, nodeName: String, delay: Int)
-    fun failProbeForScope(scopeId: String, groupName: String, nodeName: String, reason: String? = null)
-    fun completeGroupForScope(scopeId: String, groupName: String, groupDelay: Int, nodeNames: List<String>)
-    fun failGroupForScope(scopeId: String, groupName: String, reason: String? = null)
-    fun finishGroupTestingForScope(scopeId: String, groupName: String, nodeNames: List<String>)
+    fun readDelayForScope(scopeId: String, scopeEpoch: Long, key: String): Int?
+    fun recordDelayForScope(scopeId: String, scopeEpoch: Long, key: String, delay: Int)
+    fun recordProbeResultForScope(scopeId: String, scopeEpoch: Long, key: String, delay: Int)
+    fun completeProbeForScope(scopeId: String, scopeEpoch: Long, groupName: String, nodeName: String, delay: Int)
+    fun failProbeForScope(
+        scopeId: String,
+        scopeEpoch: Long,
+        groupName: String,
+        nodeName: String,
+        reason: String? = null
+    )
+    fun completeGroupForScope(
+        scopeId: String,
+        scopeEpoch: Long,
+        groupName: String,
+        groupDelay: Int,
+        nodeNames: List<String>
+    )
+    fun failGroupForScope(scopeId: String, scopeEpoch: Long, groupName: String, reason: String? = null)
+    fun finishGroupTestingForScope(scopeId: String, scopeEpoch: Long, groupName: String, nodeNames: List<String>)
     fun isTesting(key: String): Boolean
-    fun addTesting(key: String)
-    fun addTestingKeys(keys: Collection<String>)
-    fun removeTestingForScope(scopeId: String, key: String)
+    fun addTestingForScope(scopeId: String, scopeEpoch: Long, key: String)
+    fun addTestingKeysForScope(scopeId: String, scopeEpoch: Long, keys: Collection<String>)
+    fun removeTestingForScope(scopeId: String, scopeEpoch: Long, key: String)
     fun findGroupContainingNode(nodeName: String): String?
     fun updateLiveGroupNow(groupName: String, now: String, expectedScopeEpoch: Long)
     suspend fun publishDelayCacheOnMain()
@@ -68,14 +88,29 @@ internal class ProxiesSpeedTestEngine(
     private val scope: CoroutineScope,
     private val host: SpeedTestHost,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val coreOps: SpeedTestCoreOps = SpeedTestCoreOps()
+    private val coreOps: SpeedTestCoreOps = SpeedTestCoreOps(),
+    singleNodeConcurrency: Int = SINGLE_NODE_MAX_CONCURRENCY
 ) {
     private val lastAutoTestTimes = ConcurrentHashMap<String, Long>()
+    private val jobLock = Any()
+    private val singleNodeSemaphore = Semaphore(singleNodeConcurrency.coerceAtLeast(1))
+    private var speedTestsParentJob: CompletableJob = SupervisorJob(scope.coroutineContext[Job])
     private var autoTestJob: Job? = null
 
     fun cancelAll() {
-        autoTestJob?.cancel()
-        autoTestJob = null
+        val oldParent = synchronized(jobLock) {
+            autoTestJob?.cancel()
+            autoTestJob = null
+            val previous = speedTestsParentJob
+            speedTestsParentJob = SupervisorJob(scope.coroutineContext[Job])
+            previous
+        }
+        oldParent.cancel()
+    }
+
+    private fun launchTracked(block: suspend CoroutineScope.() -> Unit): Job {
+        val parent = synchronized(jobLock) { speedTestsParentJob }
+        return scope.launch(parent + ioDispatcher, block = block)
     }
 
     fun runSpeedTestForGroup(groupName: String, isAutoTest: Boolean): Job {
@@ -83,24 +118,29 @@ internal class ProxiesSpeedTestEngine(
         if (groupName.isNotBlank() && host.isTesting(groupTestingKey)) {
             return Job().apply { complete() }
         }
-        val runScopeId = host.currentScopeId()
-        val runScopeEpoch = host.currentScopeEpoch()
+        val runScope = SpeedTestRunScope(
+            id = host.currentScopeId(),
+            epoch = host.currentScopeEpoch()
+        )
         if (!isAutoTest && groupName.isNotBlank()) {
-            markInitialGroupTesting(groupName, groupTestingKey)
+            markInitialGroupTesting(groupName, groupTestingKey, runScope)
         }
-        return scope.launch(ioDispatcher) {
-            executeGroupSweep(groupName, isAutoTest, runScopeId, runScopeEpoch)
+        return launchTracked {
+            executeGroupSweep(groupName, isAutoTest, runScope)
         }
     }
 
     fun runSpeedTestForSingleNode(groupName: String?, nodeName: String) {
         val scopedKey = if (!groupName.isNullOrBlank()) "$groupName:$nodeName" else nodeName
         if (host.isTesting(scopedKey)) return
-        val runScopeId = host.currentScopeId()
+        val runScope = SpeedTestRunScope(
+            id = host.currentScopeId(),
+            epoch = host.currentScopeEpoch()
+        )
         val isSubGroup = host.parsedProfileSnapshot().groups.containsKey(nodeName) ||
             host.readLiveGroup(nodeName) != null
         if (isSubGroup) {
-            runSubGroupSingleTest(groupName, nodeName, scopedKey, runScopeId)
+            runSubGroupSingleTest(groupName, nodeName, scopedKey, runScope)
             return
         }
         val targetGroup = groupName?.takeIf { name -> name.isNotBlank() }
@@ -111,43 +151,47 @@ internal class ProxiesSpeedTestEngine(
         }
         val targetScopedKey = "$targetGroup:$nodeName"
         if (host.isTesting(targetScopedKey)) return
-        host.addTesting(targetScopedKey)
-        scope.launch(ioDispatcher) {
+        host.addTestingForScope(runScope.id, runScope.epoch, targetScopedKey)
+        launchTracked {
             try {
-                coreOps.ensureCoreLoaded(host.appContext())
-                val singleDelay = coreOps.testProxyDelay(nodeName, targetGroup)
-                host.completeProbeForScope(runScopeId, targetGroup, nodeName, singleDelay)
+                val singleDelay = singleNodeSemaphore.withPermit {
+                    coreOps.ensureCoreLoaded(host.appContext())
+                    coreOps.testProxyDelay(nodeName, targetGroup)
+                }
+                host.completeProbeForScope(runScope.id, runScope.epoch, targetGroup, nodeName, singleDelay)
                 host.publishDelayCacheOnMain()
             } catch (e: CancellationException) {
-                host.removeTestingForScope(runScopeId, targetScopedKey)
+                host.removeTestingForScope(runScope.id, runScope.epoch, targetScopedKey)
                 throw e
             } catch (e: Exception) {
                 Log.e(ENGINE_TAG, "Speed test failed for node $nodeName: ${e.message}", e)
-                host.failProbeForScope(runScopeId, targetGroup, nodeName, e.message)
+                host.failProbeForScope(runScope.id, runScope.epoch, targetGroup, nodeName, e.message)
                 host.publishDelayCacheOnMain()
             }
         }
     }
 
     fun triggerAutoSpeedTest() {
-        if (autoTestJob?.isActive == true) return
-        autoTestJob = scope.launch(ioDispatcher) {
-            try {
-                if (!coreOps.isCoreLoaded()) {
-                    coreOps.ensureCoreLoaded(host.appContext())
+        synchronized(jobLock) {
+            if (autoTestJob?.isActive == true) return
+            autoTestJob = launchTracked {
+                try {
+                    if (!coreOps.isCoreLoaded()) {
+                        coreOps.ensureCoreLoaded(host.appContext())
+                    }
+                    val now = System.currentTimeMillis()
+                    val groupsToTest = selectAutoGroupsDueForTest(now)
+                    for (groupName in groupsToTest) {
+                        lastAutoTestTimes[groupName] = System.currentTimeMillis()
+                        // Await each group so the sweep cannot overlap itself or finish early.
+                        runSpeedTestForGroup(groupName, isAutoTest = true).join()
+                        delay(200L)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(ENGINE_TAG, "Auto speed test failed", e)
                 }
-                val now = System.currentTimeMillis()
-                val groupsToTest = selectAutoGroupsDueForTest(now)
-                for (groupName in groupsToTest) {
-                    lastAutoTestTimes[groupName] = System.currentTimeMillis()
-                    // Await each group so the sweep cannot overlap itself or finish early.
-                    runSpeedTestForGroup(groupName, isAutoTest = true).join()
-                    delay(200L)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(ENGINE_TAG, "Auto speed test failed", e)
             }
         }
     }
@@ -156,28 +200,32 @@ internal class ProxiesSpeedTestEngine(
         parentGroup: String?,
         subGroupName: String,
         scopedKey: String,
-        runScopeId: String
+        runScope: SpeedTestRunScope
     ) {
-        host.addTesting(scopedKey)
+        host.addTestingForScope(runScope.id, runScope.epoch, scopedKey)
         // join() avoids invokeOnCompletion's @InternalCoroutinesApi 3-arg overload ambiguity.
-        scope.launch(ioDispatcher) {
+        launchTracked {
             try {
                 runSpeedTestForGroup(subGroupName, isAutoTest = false).join()
-                val resolved = host.readDelayForScope(runScopeId, subGroupName) ?: -1
-                host.completeProbeForScope(runScopeId, parentGroup.orEmpty(), subGroupName, resolved)
+                val resolved = host.readDelayForScope(runScope.id, runScope.epoch, subGroupName) ?: -1
+                host.completeProbeForScope(runScope.id, runScope.epoch, parentGroup.orEmpty(), subGroupName, resolved)
                 host.publishDelayCacheOnMain()
             } catch (e: CancellationException) {
-                host.removeTestingForScope(runScopeId, scopedKey)
+                host.removeTestingForScope(runScope.id, runScope.epoch, scopedKey)
                 throw e
             } catch (e: Exception) {
                 Log.w(ENGINE_TAG, "Sub-group single test failed for $subGroupName", e)
-                host.failProbeForScope(runScopeId, parentGroup.orEmpty(), subGroupName, e.message)
+                host.failProbeForScope(runScope.id, runScope.epoch, parentGroup.orEmpty(), subGroupName, e.message)
                 host.publishDelayCacheOnMain()
             }
         }
     }
 
-    private fun markInitialGroupTesting(groupName: String, groupTestingKey: String) {
+    private fun markInitialGroupTesting(
+        groupName: String,
+        groupTestingKey: String,
+        runScope: SpeedTestRunScope
+    ) {
         val initialGroup = host.readLiveGroup(groupName)
             ?: host.parsedProfileSnapshot().groups[groupName]
             ?: host.fallbackGroupData(groupName)
@@ -187,14 +235,13 @@ internal class ProxiesSpeedTestEngine(
                 ?.forEach { proxy -> add("$groupName:${proxy.name}") }
             add(groupTestingKey)
         }
-        host.addTestingKeys(keys)
+        host.addTestingKeysForScope(runScope.id, runScope.epoch, keys)
     }
 
     private suspend fun executeGroupSweep(
         groupName: String,
         isAutoTest: Boolean,
-        runScopeId: String,
-        runScopeEpoch: Long
+        runScope: SpeedTestRunScope
     ) {
         try {
             coreOps.ensureCoreLoaded(host.appContext())
@@ -208,8 +255,7 @@ internal class ProxiesSpeedTestEngine(
                             probeSingleGroup(
                                 groupName = targetGroup,
                                 isAutoTest = isAutoTest,
-                                runScopeId = runScopeId,
-                                runScopeEpoch = runScopeEpoch,
+                                runScope = runScope,
                                 subGroupBatchCache = subGroupBatchCache
                             )
                         }
@@ -219,13 +265,13 @@ internal class ProxiesSpeedTestEngine(
             }
         } catch (e: CancellationException) {
             if (groupName.isNotBlank()) {
-                host.finishGroupTestingForScope(runScopeId, groupName, emptyList())
+                host.finishGroupTestingForScope(runScope.id, runScope.epoch, groupName, emptyList())
             }
             throw e
         } catch (e: Exception) {
             Log.w(ENGINE_TAG, "Group speed test failed for $groupName", e)
             if (groupName.isNotBlank()) {
-                host.failGroupForScope(runScopeId, groupName, e.message)
+                host.failGroupForScope(runScope.id, runScope.epoch, groupName, e.message)
                 host.publishDelayCacheOnMain()
             }
         }
@@ -234,8 +280,7 @@ internal class ProxiesSpeedTestEngine(
     private suspend fun probeSingleGroup(
         groupName: String,
         isAutoTest: Boolean,
-        runScopeId: String,
-        runScopeEpoch: Long,
+        runScope: SpeedTestRunScope,
         subGroupBatchCache: ConcurrentHashMap<String, Deferred<Int>>
     ) {
         val groupKey = "group:$groupName"
@@ -247,24 +292,24 @@ internal class ProxiesSpeedTestEngine(
             ?.map { proxy -> proxy.name }
             .orEmpty()
         if (allNodeNames.isEmpty()) {
-            host.removeTestingForScope(runScopeId, groupKey)
+            host.removeTestingForScope(runScope.id, runScope.epoch, groupKey)
             return
         }
 
         val memberSubGroups = allNodeNames.filter { name -> isKnownGroup(name) }.toSet()
         val leafNodeNames = allNodeNames.filter { name -> name !in memberSubGroups }
         val scopedKeys = allNodeNames.map { name -> "$groupName:$name" }
-        markGroupNodesTesting(groupKey, scopedKeys, isAutoTest)
+        markGroupNodesTesting(groupKey, scopedKeys, isAutoTest, runScope)
 
         var settled = false
         try {
             coroutineScope {
                 val parentJob = async(ioDispatcher) {
-                    probeLeafNodes(groupName, leafNodeNames, memberSubGroups, runScopeId)
+                    probeLeafNodes(groupName, leafNodeNames, memberSubGroups, runScope)
                 }
                 val subJobs = memberSubGroups.map { subGroup ->
                     async(ioDispatcher) {
-                        probeMemberSubGroup(groupName, subGroup, runScopeId, runScopeEpoch, subGroupBatchCache)
+                        probeMemberSubGroup(groupName, subGroup, runScope, subGroupBatchCache)
                     }
                 }
                 val groupDelays = parentJob.await()
@@ -275,8 +320,7 @@ internal class ProxiesSpeedTestEngine(
                     allNodeNames = allNodeNames,
                     memberSubGroups = memberSubGroups,
                     groupDelays = groupDelays,
-                    runScopeId = runScopeId,
-                    runScopeEpoch = runScopeEpoch
+                    runScope = runScope
                 )
                 settled = true
             }
@@ -284,11 +328,11 @@ internal class ProxiesSpeedTestEngine(
             throw e
         } catch (e: Exception) {
             Log.w(ENGINE_TAG, "Group probe failed for $groupName", e)
-            host.failGroupForScope(runScopeId, groupName, e.message)
+            host.failGroupForScope(runScope.id, runScope.epoch, groupName, e.message)
             settled = true
         } finally {
             if (!settled) {
-                host.finishGroupTestingForScope(runScopeId, groupName, allNodeNames)
+                host.finishGroupTestingForScope(runScope.id, runScope.epoch, groupName, allNodeNames)
             }
         }
     }
@@ -296,24 +340,22 @@ internal class ProxiesSpeedTestEngine(
     private suspend fun probeMemberSubGroup(
         groupName: String,
         subGroup: String,
-        runScopeId: String,
-        runScopeEpoch: Long,
+        runScope: SpeedTestRunScope,
         batchCache: ConcurrentHashMap<String, Deferred<Int>>
     ) {
         try {
             val finalSubDelay = resolveSubGroupDelay(
                 subGroup = subGroup,
                 visited = setOf(groupName),
-                runScopeId = runScopeId,
-                runScopeEpoch = runScopeEpoch,
+                runScope = runScope,
                 batchCache = batchCache
             )
-            host.completeProbeForScope(runScopeId, groupName, subGroup, finalSubDelay)
+            host.completeProbeForScope(runScope.id, runScope.epoch, groupName, subGroup, finalSubDelay)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w(ENGINE_TAG, "Sub-group probe failed for $subGroup in $groupName", e)
-            host.failProbeForScope(runScopeId, groupName, subGroup, e.message)
+            host.failProbeForScope(runScope.id, runScope.epoch, groupName, subGroup, e.message)
         }
     }
 
@@ -321,49 +363,47 @@ internal class ProxiesSpeedTestEngine(
         groupName: String,
         leafNodeNames: List<String>,
         memberSubGroups: Set<String>,
-        runScopeId: String
+        runScope: SpeedTestRunScope
     ): Map<String, Int> {
         if (leafNodeNames.isEmpty()) return emptyMap()
         return coreOps.healthCheckGroup(groupName) { proxyName, delayMs ->
             if (!memberSubGroups.contains(proxyName)) {
-                host.completeProbeForScope(runScopeId, groupName, proxyName, delayMs)
+                host.completeProbeForScope(runScope.id, runScope.epoch, groupName, proxyName, delayMs)
             } else if (delayMs in 1..VALID_DELAY_MAX) {
-                host.recordDelayForScope(runScopeId, proxyName, delayMs)
-                host.recordDelayForScope(runScopeId, "$groupName:$proxyName", delayMs)
+                host.recordDelayForScope(runScope.id, runScope.epoch, proxyName, delayMs)
+                host.recordDelayForScope(runScope.id, runScope.epoch, "$groupName:$proxyName", delayMs)
             }
         }
     }
 
-    @Suppress("LongParameterList")
     private fun finalizeGroupProbeResults(
         groupName: String,
         fallbackGroup: ProxyGroup?,
         allNodeNames: List<String>,
         memberSubGroups: Set<String>,
         groupDelays: Map<String, Int>,
-        runScopeId: String,
-        runScopeEpoch: Long
+        runScope: SpeedTestRunScope
     ) {
         groupDelays.forEach { (name, delayMs) ->
-            recordGroupDelayEntry(groupName, name, delayMs, memberSubGroups.contains(name), runScopeId)
+            recordGroupDelayEntry(groupName, name, delayMs, memberSubGroups.contains(name), runScope)
         }
         val finalGroup = coreOps.queryGroup(groupName)
         val bestNodeName = finalGroup?.now ?: fallbackGroup?.now.orEmpty()
-        val rawBest = host.readDelayForScope(runScopeId, "$groupName:$bestNodeName")
-            ?: host.readDelayForScope(runScopeId, bestNodeName)
+        val rawBest = host.readDelayForScope(runScope.id, runScope.epoch, "$groupName:$bestNodeName")
+            ?: host.readDelayForScope(runScope.id, runScope.epoch, bestNodeName)
             ?: finalGroup?.proxies?.firstOrNull { proxy -> proxy.name == bestNodeName }?.delay
             ?: -1
         val minValid = allNodeNames.mapNotNull { name ->
-            (host.readDelayForScope(runScopeId, "$groupName:$name")
-                ?: host.readDelayForScope(runScopeId, name)
+            (host.readDelayForScope(runScope.id, runScope.epoch, "$groupName:$name")
+                ?: host.readDelayForScope(runScope.id, runScope.epoch, name)
                 ?: groupDelays[name])?.takeIf { delayVal -> delayVal in 1..VALID_DELAY_MAX }
         }.minOrNull()
         val finalGroupDelay = rawBest.takeIf { delayVal -> delayVal in 1..VALID_DELAY_MAX }
             ?: minValid
             ?: -1
-        host.completeGroupForScope(runScopeId, groupName, finalGroupDelay, allNodeNames)
+        host.completeGroupForScope(runScope.id, runScope.epoch, groupName, finalGroupDelay, allNodeNames)
         if (finalGroup != null && finalGroup.now.isNotBlank()) {
-            host.updateLiveGroupNow(groupName, finalGroup.now, runScopeEpoch)
+            host.updateLiveGroupNow(groupName, finalGroup.now, runScope.epoch)
         }
     }
 
@@ -372,15 +412,15 @@ internal class ProxiesSpeedTestEngine(
         nodeName: String,
         delayMs: Int,
         isSubGroup: Boolean,
-        runScopeId: String
+        runScope: SpeedTestRunScope
     ) {
         if (!isSubGroup) {
-            host.completeProbeForScope(runScopeId, groupName, nodeName, delayMs)
+            host.completeProbeForScope(runScope.id, runScope.epoch, groupName, nodeName, delayMs)
         } else if (delayMs in 1..VALID_DELAY_MAX) {
-            val cached = host.readDelayForScope(runScopeId, nodeName) ?: -1
+            val cached = host.readDelayForScope(runScope.id, runScope.epoch, nodeName) ?: -1
             if (cached !in 1..VALID_DELAY_MAX) {
-                host.recordDelayForScope(runScopeId, nodeName, delayMs)
-                host.recordDelayForScope(runScopeId, "$groupName:$nodeName", delayMs)
+                host.recordDelayForScope(runScope.id, runScope.epoch, nodeName, delayMs)
+                host.recordDelayForScope(runScope.id, runScope.epoch, "$groupName:$nodeName", delayMs)
             }
         }
     }
@@ -388,16 +428,15 @@ internal class ProxiesSpeedTestEngine(
     private suspend fun resolveSubGroupDelay(
         subGroup: String,
         visited: Set<String>,
-        runScopeId: String,
-        runScopeEpoch: Long,
+        runScope: SpeedTestRunScope,
         batchCache: ConcurrentHashMap<String, Deferred<Int>>
     ): Int = coroutineScope {
         if (subGroup in visited || visited.size > 4) {
-            return@coroutineScope host.readDelayForScope(runScopeId, subGroup) ?: -1
+            return@coroutineScope host.readDelayForScope(runScope.id, runScope.epoch, subGroup) ?: -1
         }
         val deferred = batchCache.getOrPut(subGroup) {
             async(ioDispatcher) {
-                computeSubGroupDelay(subGroup, visited, runScopeId, runScopeEpoch, batchCache)
+                computeSubGroupDelay(subGroup, visited, runScope, batchCache)
             }
         }
         deferred.await()
@@ -406,8 +445,7 @@ internal class ProxiesSpeedTestEngine(
     private suspend fun computeSubGroupDelay(
         subGroup: String,
         visited: Set<String>,
-        runScopeId: String,
-        runScopeEpoch: Long,
+        runScope: SpeedTestRunScope,
         batchCache: ConcurrentHashMap<String, Deferred<Int>>
     ): Int {
         val snapshot = host.readLiveGroup(subGroup)
@@ -419,7 +457,7 @@ internal class ProxiesSpeedTestEngine(
             .orEmpty()
         val nestedSubGroups = nonVirtualNames.filter { name -> isKnownGroup(name) }.toSet()
         val leafMembers = nonVirtualNames.filter { name -> name !in nestedSubGroups }
-        val subDelays = probeSubGroupLeafMembers(subGroup, leafMembers, nestedSubGroups, runScopeId)
+        val subDelays = probeSubGroupLeafMembers(subGroup, leafMembers, nestedSubGroups, runScope)
         val subGroupData = coreOps.queryGroup(subGroup) ?: snapshot
         val subBestName = subGroupData?.now.orEmpty()
         val nestedTarget = when {
@@ -428,7 +466,7 @@ internal class ProxiesSpeedTestEngine(
             else -> null
         }
         val nestedBestDelay = if (nestedTarget != null) {
-            resolveSubGroupDelay(nestedTarget, visited + subGroup, runScopeId, runScopeEpoch, batchCache)
+            resolveSubGroupDelay(nestedTarget, visited + subGroup, runScope, batchCache)
         } else {
             -1
         }
@@ -437,30 +475,36 @@ internal class ProxiesSpeedTestEngine(
             subDelays = subDelays,
             subBestName = subBestName,
             subGroupData = subGroupData,
-            runScopeId = runScopeId
+            runScope = runScope
         )
         subDelays.forEach { (subNodeName, subNodeDelay) ->
             if (subNodeName !in nestedSubGroups) {
-                host.completeProbeForScope(runScopeId, subGroup, subNodeName, subNodeDelay)
+                host.completeProbeForScope(runScope.id, runScope.epoch, subGroup, subNodeName, subNodeDelay)
             }
         }
-        host.recordProbeResultForScope(runScopeId, subGroup, finalSubDelay)
+        host.recordProbeResultForScope(runScope.id, runScope.epoch, subGroup, finalSubDelay)
         if (subGroupData != null && subGroupData.now.isNotBlank()) {
-            host.updateLiveGroupNow(subGroup, subGroupData.now, runScopeEpoch)
+            host.updateLiveGroupSelectedNodeIfPresent(subGroup, subGroupData.now, runScope.epoch)
         }
         return finalSubDelay
     }
+
+    private fun SpeedTestHost.updateLiveGroupSelectedNodeIfPresent(
+        groupName: String,
+        now: String,
+        expectedEpoch: Long
+    ) = updateLiveGroupNow(groupName, now, expectedEpoch)
 
     private suspend fun probeSubGroupLeafMembers(
         subGroup: String,
         leafMembers: List<String>,
         nestedSubGroups: Set<String>,
-        runScopeId: String
+        runScope: SpeedTestRunScope
     ): Map<String, Int> {
         if (leafMembers.isEmpty()) return emptyMap()
         return coreOps.healthCheckGroup(subGroup) { subNodeName, subNodeDelay ->
             if (subNodeName !in nestedSubGroups) {
-                host.completeProbeForScope(runScopeId, subGroup, subNodeName, subNodeDelay)
+                host.completeProbeForScope(runScope.id, runScope.epoch, subGroup, subNodeName, subNodeDelay)
             }
         }
     }
@@ -470,11 +514,11 @@ internal class ProxiesSpeedTestEngine(
         subDelays: Map<String, Int>,
         subBestName: String,
         subGroupData: ProxyGroup?,
-        runScopeId: String
+        runScope: SpeedTestRunScope
     ): Int {
         val rawBest = nestedBestDelay.takeIf { d -> d in 1..VALID_DELAY_MAX }
             ?: subDelays[subBestName]?.takeIf { d -> d in 1..VALID_DELAY_MAX }
-            ?: host.readDelayForScope(runScopeId, subBestName)?.takeIf { d -> d in 1..VALID_DELAY_MAX }
+            ?: host.readDelayForScope(runScope.id, runScope.epoch, subBestName)?.takeIf { d -> d in 1..VALID_DELAY_MAX }
             ?: subGroupData?.proxies?.firstOrNull { proxy -> proxy.name == subBestName }?.delay
                 ?.takeIf { d -> d in 1..VALID_DELAY_MAX }
             ?: -1
@@ -494,10 +538,11 @@ internal class ProxiesSpeedTestEngine(
     private fun markGroupNodesTesting(
         groupKey: String,
         scopedKeys: List<String>,
-        isAutoTest: Boolean
+        isAutoTest: Boolean,
+        runScope: SpeedTestRunScope
     ) {
         val keys = if (isAutoTest) listOf(groupKey) else scopedKeys + groupKey
-        host.addTestingKeys(keys)
+        host.addTestingKeysForScope(runScope.id, runScope.epoch, keys)
     }
 
     private fun selectAutoGroupsDueForTest(now: Long): List<String> =

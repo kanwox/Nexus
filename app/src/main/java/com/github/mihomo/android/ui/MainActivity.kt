@@ -3,10 +3,13 @@
 package com.github.mihomo.android.ui
 
 import android.Manifest
+import android.app.LocaleManager
+import android.content.Context
 import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.LocaleList
 import android.os.PowerManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -17,6 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import androidx.lifecycle.lifecycleScope
 import com.github.mihomo.android.core.ClashCore
 import com.github.mihomo.android.data.LogRepository
@@ -28,6 +32,36 @@ import com.github.mihomo.android.i18n.AppStrings
 import com.github.mihomo.android.ui.theme.MihomoTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.util.Locale
+
+private const val KEY_NOTIFICATION_PERMISSION_REQUESTED = "notification_permission_requested"
+
+/**
+ * Maps an in-app language code (`"SYSTEM"`, `"zh"`, `"en"`, `"ru"`) to a BCP-47 tag list
+ * for Android 13+ per-app [LocaleManager] synchronization. Returns an empty string for `"SYSTEM"`.
+ */
+internal fun resolvePlatformLocaleTags(languageCode: String): String =
+    when (languageCode.trim().lowercase(Locale.ROOT)) {
+        "zh" -> "zh"
+        "en" -> "en"
+        "ru" -> "ru"
+        else -> ""
+    }
+
+/**
+ * Synchronizes the in-app language preference with Android 13+ [LocaleManager] so system
+ * notifications, share sheets, and per-app language settings stay aligned. Only writes when
+ * the target differs from the current value to avoid redundant activity recreation loops.
+ */
+internal fun syncAppLocaleWithSystem(context: Context, languageCode: String) {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+    val localeManager = context.getSystemService(LocaleManager::class.java) ?: return
+    val tags = resolvePlatformLocaleTags(languageCode)
+    val target = if (tags.isEmpty()) LocaleList.getEmptyLocaleList() else LocaleList.forLanguageTags(tags)
+    if (localeManager.applicationLocales != target) {
+        runCatching { localeManager.applicationLocales = target }
+    }
+}
 
 /**
  * Activity shell: owns permission flows and theme wiring. All UI orchestration
@@ -71,9 +105,17 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         settingsManager = SettingsManager(this)
+        syncAppLocaleWithSystem(this, settingsManager.appLanguage)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+        if (savedInstanceState == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val prefs = getSharedPreferences("mihomo_settings", MODE_PRIVATE)
+            val alreadyRequested = prefs.getBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, false)
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted && !alreadyRequested) {
+                prefs.edit { putBoolean(KEY_NOTIFICATION_PERMISSION_REQUESTED, true) }
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
