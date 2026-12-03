@@ -85,9 +85,13 @@ jobs:
       - name: Run quality gates
         run: ./gradlew detekt testDebugUnitTest lintDebug checkUiTokens compileDebugAndroidTestKotlin --continue --stacktrace
 
+      # Detekt and Android Lint already fail the job in "Run quality gates" above.
+      # SARIF upload is purely observational and must not block releases when the
+      # token lacks security-events write access (e.g. fork or Dependabot PRs) or
+      # when Code Scanning is disabled / managed by Default Setup.
       - name: Upload Detekt SARIF
         if: always() && hashFiles('app/build/reports/detekt/detekt.sarif') != ''
-        continue-on-error: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        continue-on-error: true
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: app/build/reports/detekt/detekt.sarif
@@ -95,7 +99,7 @@ jobs:
 
       - name: Upload Android Lint SARIF
         if: always() && hashFiles('app/build/reports/lint-results-debug.sarif') != ''
-        continue-on-error: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+        continue-on-error: true
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           sarif_file: app/build/reports/lint-results-debug.sarif
