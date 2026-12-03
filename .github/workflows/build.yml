@@ -105,11 +105,15 @@ jobs:
           sarif_file: app/build/reports/lint-results-debug.sarif
           category: android-lint
 
-  # Runs after quality gates pass on main (Workflow Artifact only) and v* tags (GitHub Release).
+  # Runs after quality gates pass on main pushes and v* tags, publishing both a
+  # Workflow Artifact and a GitHub Release.
   release:
     name: Build Android APK
     needs: quality
     if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    concurrency:
+      group: nexus-release-publish
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -205,7 +209,7 @@ jobs:
       # Release notes live in CHANGELOG.md (Keep a Changelog format). The workflow extracts
       # the section matching the current versionName literally so dots are never wildcards.
       - name: Extract Release Notes
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
         run: |
           awk -v ver="$VERSION_NAME" '
             index($0, "## [" ver "]") == 1 { in_section = 1; next }
@@ -217,11 +221,11 @@ jobs:
           fi
           cat "${RUNNER_TEMP}/release-notes.md"
 
-      # Publishes the APK as a GitHub release strictly for v* tags (`main` pushes only
-      # produce a Workflow Artifact and never overwrite an existing release).
+      # Publishes the APK as a GitHub release on v* tags and main pushes
+      # (using v<versionName> from app/build.gradle.kts when triggered from main).
       - name: Publish Automatic Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_TITLE }}
