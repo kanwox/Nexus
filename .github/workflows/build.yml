@@ -63,10 +63,10 @@ jobs:
           packages: "platform-tools platforms;android-37.0 build-tools;37.0.0"
 
       - name: Setup Gradle
+        # Default enhanced caching (free forever for public repositories): stops Gradle
+        # daemons cleanly before saving, isolates caches per job (quality vs release),
+        # deduplicates dependencies, and avoids basic caching's frozen/corrupted single-key cache.
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
-        with:
-          # Use the 100% open-source MIT-licensed actions/cache wrapper.
-          cache-provider: basic
 
       # The repository tracks gradlew with the executable bit set (mode 100755), but a
       # checkout on a filesystem that does not preserve it (or a commit that accidentally
@@ -143,8 +143,6 @@ jobs:
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
-        with:
-          cache-provider: basic
 
       # See the note in the quality job: a lost executable bit makes ./gradlew fail with
       # "Permission denied" (exit code 126).
@@ -154,7 +152,7 @@ jobs:
       - name: Extract and Validate App Version
         id: get_version
         run: |
-          VERSION_NAME=$(grep -o 'versionName = "[^"]*"' app/build.gradle.kts | cut -d'"' -f2)
+          VERSION_NAME=$(grep -o 'versionName = "[^"]*"' app/build.gradle.kts | head -n 1 | cut -d'"' -f2)
           if [ -z "$VERSION_NAME" ]; then
             echo "::error::Failed to extract versionName from app/build.gradle.kts"
             exit 1
@@ -179,7 +177,21 @@ jobs:
           fi
 
       - name: Build Release APK
-        run: ./gradlew assembleRelease --no-daemon --stacktrace
+        run: |
+          # Single-invocation CI release job gains nothing from persisting configuration cache
+          # (no cache-encryption-key) and avoids Gradle 9 / AGP 9 CC serialization edge cases.
+          # Retry once after a short backoff to absorb transient Maven / Google Maven blips.
+          for attempt in 1 2; do
+            if ./gradlew assembleRelease --no-daemon --no-configuration-cache --stacktrace; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 2 ]; then
+              echo "::error::assembleRelease failed after 2 attempts"
+              exit 1
+            fi
+            echo "::warning::assembleRelease attempt $attempt failed; retrying in 15s..."
+            sleep 15
+          done
 
       - name: Prepare and Verify APK Output
         run: |
@@ -192,7 +204,13 @@ jobs:
             exit 1
           fi
           cp app/build/outputs/apk/release/app-release.apk build_output/Nexus-arm64-v8a-release.apk
-          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose --print-certs build_output/Nexus-arm64-v8a-release.apk
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          APKSIGNER="${SDK_DIR}/build-tools/37.0.0/apksigner"
+          if [ ! -x "$APKSIGNER" ]; then
+            echo "::error::apksigner not found or not executable at: $APKSIGNER"
+            exit 1
+          fi
+          "$APKSIGNER" verify --verbose --print-certs build_output/Nexus-arm64-v8a-release.apk
           # Write bare filename checksums so `sha256sum -c SHA256SUMS` works in the download directory.
           (cd build_output && sha256sum Nexus-arm64-v8a-release.apk > SHA256SUMS)
           ls -lh build_output
@@ -202,6 +220,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Nexus-arm64-v8a-apk
+          if-no-files-found: error
           path: |
             build_output/Nexus-arm64-v8a-release.apk
             build_output/SHA256SUMS
@@ -227,13 +246,13 @@ jobs:
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
         with:
+          token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ env.RELEASE_TAG }}
           name: ${{ env.RELEASE_TITLE }}
           body_path: ${{ runner.temp }}/release-notes.md
           draft: false
           prerelease: ${{ env.RELEASE_IS_PRERELEASE == 'true' }}
+          fail_on_unmatched_files: true
           files: |
             build_output/Nexus-arm64-v8a-release.apk
             build_output/SHA256SUMS
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
