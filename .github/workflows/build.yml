@@ -66,7 +66,7 @@ jobs:
         # Default enhanced caching (free forever for public repositories): stops Gradle
         # daemons cleanly before saving, isolates caches per job (quality vs release),
         # deduplicates dependencies, and avoids basic caching's frozen/corrupted single-key cache.
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       # The repository tracks gradlew with the executable bit set (mode 100755), but a
       # checkout on a filesystem that does not preserve it (or a commit that accidentally
@@ -142,7 +142,7 @@ jobs:
           packages: "platform-tools platforms;android-37.0 build-tools;37.0.0"
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       # See the note in the quality job: a lost executable bit makes ./gradlew fail with
       # "Permission denied" (exit code 126).
