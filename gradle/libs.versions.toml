@@ -16,7 +16,7 @@ kotlinx-serialization-json = "1.13.0"
 okhttp = "5.5.1"
 snakeyaml = "2.7"
 quickjs = "1.0.18"
-zxing = "3.5.4"
+zxing = "3.6.0"
 
 junit = "4.13.2"
 androidx-test-ext-junit = "1.3.0"
